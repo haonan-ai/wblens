@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wblens"
+version = "0.1.0"
+description = "Zero-dependency local-first Web dashboard, shareable offline HTML report builder, and TensorBoard/CSV/Trackio/SwanLab migration bridge for offline .wandb runs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  {name = "haonan-ai", email = "100451453+haonan-ai@users.noreply.github.com"}
+]
+requires-python = ">=3.10"
+keywords = [
+  "wandb",
+  "offline",
+  "experiment-tracking",
+  "machine-learning",
+  "deep-learning",
+  "tensorboard",
+  "dashboard",
+  "visualization",
+  "mlops",
+  "cli",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Visualization",
+]
+dependencies = []
+
+[project.scripts]
+wblens = "wblens.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/haonan-ai/wblens"
+Repository = "https://github.com/haonan-ai/wblens"
+Issues = "https://github.com/haonan-ai/wblens/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+wblens = ["py.typed"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]

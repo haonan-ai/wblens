@@ -1,0 +1,1027 @@
+"""SQLite incremental run indexer, LTTB downsampler, media scanner, and demo generator."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import sqlite3
+import struct
+import threading
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .datastore import WandbWriter, read_wandb_records
+
+MEDIA_EXTENSIONS: dict[str, str] = {
+    ".png": "image",
+    ".jpg": "image",
+    ".jpeg": "image",
+    ".webp": "image",
+    ".gif": "image",
+    ".bmp": "image",
+    ".mp4": "video",
+    ".webm": "video",
+    ".wav": "audio",
+    ".mp3": "audio",
+    ".ogg": "audio",
+    ".json": "table",
+}
+
+
+def _safe_is_file(p: Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def lttb_downsample(
+    points: list[tuple[float, float]],
+    threshold: int,
+) -> list[tuple[float, float]]:
+    """Largest-Triangle-Three-Buckets (LTTB) downsampling preserving visual extrema."""
+    n = len(points)
+    if threshold <= 2 or n <= threshold:
+        return points
+
+    sampled: list[tuple[float, float]] = [points[0]]
+    bucket_size = (n - 2) / (threshold - 2)
+    a = 0
+
+    for i in range(threshold - 2):
+        # Average point for next bucket
+        avg_start = int(math.floor((i + 1) * bucket_size)) + 1
+        avg_end = int(math.floor((i + 2) * bucket_size)) + 1
+        if avg_end > n:
+            avg_end = n
+        avg_len = max(1, avg_end - avg_start)
+        avg_x = 0.0
+        avg_y = 0.0
+        for j in range(avg_start, avg_end):
+            avg_x += points[j][0]
+            avg_y += points[j][1]
+        avg_x /= avg_len
+        avg_y /= avg_len
+
+        # Current bucket range
+        range_offs = int(math.floor(i * bucket_size)) + 1
+        range_to = int(math.floor((i + 1) * bucket_size)) + 1
+        if range_to >= n:
+            range_to = n - 1
+
+        ax, ay = points[a]
+        max_area = -1.0
+        next_a = range_offs
+
+        for j in range(range_offs, range_to):
+            px, py = points[j]
+            area = abs((ax - avg_x) * (py - ay) - (ax - px) * (avg_y - ay))
+            if area > max_area:
+                max_area = area
+                next_a = j
+
+        sampled.append(points[next_a])
+        a = next_a
+
+    sampled.append(points[-1])
+    return sampled
+
+
+def _flatten_dict(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in d.items():
+        if k == "_wandb" and isinstance(v, dict):
+            continue
+        full = f"{prefix}.{k}" if prefix else str(k)
+        if isinstance(v, dict) and v and "value" in v and len(v) <= 2 and "desc" in v:
+            # Older wandb config.yaml format: {lr: {desc: null, value: 0.001}}
+            out[full] = v["value"]
+        elif isinstance(v, dict) and v and not any(x in v for x in ("_type", "path", "sha256")):
+            out.update(_flatten_dict(v, full))
+        else:
+            out[full] = v
+    return out
+
+
+def discover_wandb_files(root: Path, *, max_depth: int = 4) -> list[Path]:
+    """Find unique `.wandb` run files under `root`, deduplicating `latest-run` symlinks."""
+    if _safe_is_file(root) and root.suffix == ".wandb":
+        return [root.resolve()]
+
+    if not _safe_is_dir(root):
+        return []
+
+    found_by_real: dict[str, Path] = {}
+
+    def _register(candidate: Path) -> None:
+        try:
+            real = os.path.realpath(str(candidate))
+        except OSError:
+            return
+        prev = found_by_real.get(real)
+        if prev is None:
+            found_by_real[real] = Path(real)
+        elif "latest-run" in prev.parts and "latest-run" not in candidate.parts:
+            found_by_real[real] = Path(real)
+
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            if name in {".git", "__pycache__", "node_modules", ".venv", "venv"}:
+                continue
+            if name == "latest-run" and entry.is_symlink():
+                # Skip symlink alias; real directory will be discovered directly
+                continue
+            if _safe_is_file(entry) and name.endswith(".wandb"):
+                _register(entry)
+            elif _safe_is_dir(entry) and not entry.is_symlink():
+                _walk(entry, depth + 1)
+
+    _walk(root, 0)
+    return sorted(found_by_real.values(), key=lambda p: p.parent.name, reverse=True)
+
+
+def _uid_for_path(wandb_path: Path) -> str:
+    h = hashlib.sha1(str(wandb_path.resolve()).encode("utf-8")).hexdigest()[:10]
+    stem = wandb_path.stem.replace("run-", "")
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]", "", stem)[:16] or "run"
+    return f"{safe_stem}-{h}"
+
+
+@dataclass(slots=True)
+class RunMeta:
+    uid: str
+    run_id: str
+    project: str
+    name: str
+    run_group: str
+    job_type: str
+    notes: str
+    tags: list[str]
+    host: str
+    state: str
+    exit_code: int | None
+    start_time: float
+    runtime: float
+    dir_path: str
+    wandb_path: str
+    config: dict[str, Any] = field(default_factory=dict)
+    summary: dict[str, Any] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    num_steps: int = 0
+    num_metrics: int = 0
+
+
+class RunStore:
+    """Thread-safe SQLite store incrementally indexing `.wandb` runs from a root directory."""
+
+    def __init__(self, root: Path, *, db_path: str = ":memory:") -> None:
+        self.root = root.resolve()
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._auto_steps: dict[str, int] = {}
+        self._sys_idx: dict[str, int] = {}
+        self._log_seq: dict[str, int] = {}
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                PRAGMA synchronous=NORMAL;
+
+                CREATE TABLE IF NOT EXISTS runs (
+                    uid TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    run_group TEXT NOT NULL,
+                    job_type TEXT NOT NULL,
+                    notes TEXT NOT NULL,
+                    tags_json TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    exit_code INTEGER,
+                    start_time REAL NOT NULL,
+                    runtime REAL NOT NULL,
+                    dir_path TEXT NOT NULL,
+                    wandb_path TEXT NOT NULL,
+                    byte_offset INTEGER NOT NULL,
+                    mtime REAL NOT NULL,
+                    size INTEGER NOT NULL,
+                    config_json TEXT NOT NULL,
+                    summary_json TEXT NOT NULL,
+                    warnings_json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS scalars (
+                    run_uid TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    runtime REAL NOT NULL,
+                    ts REAL NOT NULL,
+                    value REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_scalars_rm ON scalars(run_uid, metric, step);
+                CREATE INDEX IF NOT EXISTS idx_scalars_m ON scalars(metric);
+
+                CREATE TABLE IF NOT EXISTS sys_metrics (
+                    run_uid TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    idx INTEGER NOT NULL,
+                    ts REAL NOT NULL,
+                    value REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sys_rm ON sys_metrics(run_uid, metric, idx);
+
+                CREATE TABLE IF NOT EXISTS logs (
+                    run_uid TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    ts REAL NOT NULL,
+                    stream TEXT NOT NULL,
+                    line TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_logs_rs ON logs(run_uid, seq);
+
+                CREATE TABLE IF NOT EXISTS media (
+                    run_uid TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    caption TEXT NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    UNIQUE(run_uid, rel_path)
+                );
+                """
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def scan(self) -> dict[str, int]:
+        """Discover and incrementally index all `.wandb` runs under `self.root`."""
+        files = discover_wandb_files(self.root)
+        indexed = 0
+        updated = 0
+        now = time.time()
+
+        with self._lock:
+            for wandb_file in files:
+                try:
+                    st = wandb_file.stat()
+                except OSError:
+                    continue
+
+                uid = _uid_for_path(wandb_file)
+                row = self._conn.execute(
+                    "SELECT byte_offset, mtime, size, config_json, summary_json, warnings_json, "
+                    "run_id, project, name, run_group, job_type, notes, tags_json, host, state, "
+                    "exit_code, start_time, runtime FROM runs WHERE uid = ?",
+                    (uid,),
+                ).fetchone()
+
+                if row is not None and row["size"] == st.st_size and abs(row["mtime"] - st.st_mtime) < 1e-6:
+                    indexed += 1
+                    continue
+
+                if row is None or st.st_size < row["size"]:
+                    # Fresh run or rewritten file
+                    self._clear_run_data(uid)
+                    start_offset = 0
+                    meta: dict[str, Any] = {
+                        "run_id": wandb_file.stem.replace("run-", ""),
+                        "project": "default",
+                        "name": wandb_file.parent.name,
+                        "run_group": "",
+                        "job_type": "",
+                        "notes": "",
+                        "tags": [],
+                        "host": "",
+                        "state": "running" if (now - st.st_mtime) < 120 else "offline",
+                        "exit_code": None,
+                        "start_time": st.st_mtime,
+                        "runtime": 0.0,
+                    }
+                    config: dict[str, Any] = {}
+                    summary: dict[str, Any] = {}
+                    warnings: list[str] = []
+                    self._auto_steps[uid] = 0
+                    self._sys_idx[uid] = 0
+                    self._log_seq[uid] = 0
+                else:
+                    start_offset = int(row["byte_offset"])
+                    meta = {
+                        "run_id": row["run_id"],
+                        "project": row["project"],
+                        "name": row["name"],
+                        "run_group": row["run_group"],
+                        "job_type": row["job_type"],
+                        "notes": row["notes"],
+                        "tags": json.loads(row["tags_json"]),
+                        "host": row["host"],
+                        "state": row["state"],
+                        "exit_code": row["exit_code"],
+                        "start_time": float(row["start_time"]),
+                        "runtime": float(row["runtime"]),
+                    }
+                    config = json.loads(row["config_json"])
+                    summary = json.loads(row["summary_json"])
+                    warnings = json.loads(row["warnings_json"])
+
+                records, next_offset, rec_warnings = read_wandb_records(
+                    wandb_file,
+                    start_offset=start_offset,
+                    verify_crc=True,
+                )
+                if rec_warnings:
+                    warnings.extend(rec_warnings)
+                    warnings = warnings[-30:]
+
+                scalar_batch: list[tuple[Any, ...]] = []
+                sys_batch: list[tuple[Any, ...]] = []
+                log_batch: list[tuple[Any, ...]] = []
+                media_batch: list[tuple[Any, ...]] = []
+
+                for rec in records:
+                    p = rec.payload
+                    if rec.kind == "run":
+                        if p.get("run_id"):
+                            meta["run_id"] = p["run_id"]
+                        if p.get("project"):
+                            meta["project"] = p["project"]
+                        if p.get("display_name"):
+                            meta["name"] = p["display_name"]
+                        elif p.get("run_id") and meta["name"] == wandb_file.parent.name:
+                            meta["name"] = p["run_id"]
+                        if p.get("run_group"):
+                            meta["run_group"] = p["run_group"]
+                        if p.get("job_type"):
+                            meta["job_type"] = p["job_type"]
+                        if p.get("notes"):
+                            meta["notes"] = p["notes"]
+                        if p.get("tags"):
+                            meta["tags"] = list(dict.fromkeys(meta["tags"] + p["tags"]))
+                        if p.get("host"):
+                            meta["host"] = p["host"]
+                        if p.get("start_time"):
+                            meta["start_time"] = float(p["start_time"])
+                        if p.get("config"):
+                            config.update(_flatten_dict(p["config"]))
+                        if p.get("summary"):
+                            summary.update(p["summary"])
+                    elif rec.kind == "config":
+                        config.update(_flatten_dict(p.get("update", {})))
+                        for rem in p.get("remove", []):
+                            config.pop(rem, None)
+                    elif rec.kind == "summary":
+                        for k, v in p.get("update", {}).items():
+                            if not k.startswith("_wandb"):
+                                summary[k] = v
+                        for rem in p.get("remove", []):
+                            summary.pop(rem, None)
+                    elif rec.kind == "history":
+                        items = p.get("items", {})
+                        explicit_step = p.get("step")
+                        raw_step = items.get("_step", explicit_step)
+                        if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool):
+                            step_val = int(raw_step)
+                            self._auto_steps[uid] = max(self._auto_steps.get(uid, 0), step_val + 1)
+                        else:
+                            step_val = self._auto_steps.get(uid, 0)
+                            self._auto_steps[uid] = step_val + 1
+
+                        rt_raw = items.get("_runtime")
+                        if _is_finite_number(rt_raw):
+                            rt_val = float(rt_raw)
+                        elif p.get("relative_time_ms") is not None:
+                            rt_val = float(p["relative_time_ms"]) / 1000.0
+                        else:
+                            rt_val = float(step_val)
+                        meta["runtime"] = max(float(meta["runtime"]), rt_val)
+
+                        ts_raw = items.get("_timestamp")
+                        ts_val = float(ts_raw) if _is_finite_number(ts_raw) else (float(meta["start_time"]) + rt_val)
+
+                        for k, v in items.items():
+                            if k in {"_step", "_runtime", "_timestamp"} or k.startswith("_wandb"):
+                                continue
+                            if _is_finite_number(v):
+                                scalar_batch.append((uid, k, step_val, rt_val, ts_val, float(v)))
+                                summary[k] = float(v)
+                            elif isinstance(v, dict):
+                                self._extract_media_from_item(uid, k, step_val, v, media_batch)
+                    elif rec.kind == "stats":
+                        ts_val = float(p.get("timestamp") or now)
+                        idx = self._sys_idx.get(uid, 0)
+                        self._sys_idx[uid] = idx + 1
+                        for k, v in p.get("items", {}).items():
+                            if _is_finite_number(v):
+                                metric_name = k if k.startswith("system.") else f"system.{k}"
+                                sys_batch.append((uid, metric_name, idx, ts_val, float(v)))
+                    elif rec.kind == "output":
+                        seq = self._log_seq.get(uid, 0)
+                        self._log_seq[uid] = seq + 1
+                        log_batch.append(
+                            (uid, seq, float(p.get("timestamp") or 0.0), p.get("stream", "stdout"), p.get("line", ""))
+                        )
+                    elif rec.kind == "exit":
+                        code = int(p.get("exit_code", 0))
+                        meta["exit_code"] = code
+                        meta["state"] = "finished" if code == 0 else "crashed"
+                        if p.get("runtime"):
+                            meta["runtime"] = max(float(meta["runtime"]), float(p["runtime"]))
+                        elif p.get("relative_time_ms"):
+                            meta["runtime"] = max(float(meta["runtime"]), float(p["relative_time_ms"]) / 1000.0)
+
+                # Scan local files/ fallback (metadata, output.log, media/)
+                files_dir = wandb_file.parent / "files"
+                if _safe_is_dir(files_dir):
+                    self._enrich_from_files_dir(uid, files_dir, meta, summary, log_batch, media_batch)
+
+                if scalar_batch:
+                    self._conn.executemany(
+                        "INSERT INTO scalars(run_uid, metric, step, runtime, ts, value) VALUES (?, ?, ?, ?, ?, ?)",
+                        scalar_batch,
+                    )
+                if sys_batch:
+                    self._conn.executemany(
+                        "INSERT INTO sys_metrics(run_uid, metric, idx, ts, value) VALUES (?, ?, ?, ?, ?)",
+                        sys_batch,
+                    )
+                if log_batch:
+                    self._conn.executemany(
+                        "INSERT INTO logs(run_uid, seq, ts, stream, line) VALUES (?, ?, ?, ?, ?)",
+                        log_batch,
+                    )
+                if media_batch:
+                    self._conn.executemany(
+                        "INSERT OR IGNORE INTO media(run_uid, key, step, kind, rel_path, caption, width, height) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        media_batch,
+                    )
+
+                self._conn.execute(
+                    """
+                    INSERT INTO runs(
+                        uid, run_id, project, name, run_group, job_type, notes, tags_json,
+                        host, state, exit_code, start_time, runtime, dir_path, wandb_path,
+                        byte_offset, mtime, size, config_json, summary_json, warnings_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(uid) DO UPDATE SET
+                        run_id=excluded.run_id,
+                        project=excluded.project,
+                        name=excluded.name,
+                        run_group=excluded.run_group,
+                        job_type=excluded.job_type,
+                        notes=excluded.notes,
+                        tags_json=excluded.tags_json,
+                        host=excluded.host,
+                        state=excluded.state,
+                        exit_code=excluded.exit_code,
+                        start_time=excluded.start_time,
+                        runtime=excluded.runtime,
+                        byte_offset=excluded.byte_offset,
+                        mtime=excluded.mtime,
+                        size=excluded.size,
+                        config_json=excluded.config_json,
+                        summary_json=excluded.summary_json,
+                        warnings_json=excluded.warnings_json
+                    """,
+                    (
+                        uid,
+                        meta["run_id"],
+                        meta["project"],
+                        meta["name"],
+                        meta["run_group"],
+                        meta["job_type"],
+                        meta["notes"],
+                        json.dumps(meta["tags"], ensure_ascii=False),
+                        meta["host"],
+                        meta["state"],
+                        meta["exit_code"],
+                        meta["start_time"],
+                        meta["runtime"],
+                        str(wandb_file.parent),
+                        str(wandb_file),
+                        next_offset,
+                        st.st_mtime,
+                        st.st_size,
+                        json.dumps(config, ensure_ascii=False),
+                        json.dumps(summary, ensure_ascii=False),
+                        json.dumps(warnings, ensure_ascii=False),
+                    ),
+                )
+                indexed += 1
+                updated += 1
+
+            self._conn.commit()
+        return {"total_runs": indexed, "updated_runs": updated}
+
+    def _clear_run_data(self, uid: str) -> None:
+        self._conn.execute("DELETE FROM scalars WHERE run_uid = ?", (uid,))
+        self._conn.execute("DELETE FROM sys_metrics WHERE run_uid = ?", (uid,))
+        self._conn.execute("DELETE FROM logs WHERE run_uid = ?", (uid,))
+        self._conn.execute("DELETE FROM media WHERE run_uid = ?", (uid,))
+
+    @staticmethod
+    def _extract_media_from_item(
+        uid: str,
+        key: str,
+        step: int,
+        item: dict[str, Any],
+        media_batch: list[tuple[Any, ...]],
+    ) -> None:
+        mtype = str(item.get("_type", ""))
+        if mtype in {"image-file", "video-file", "audio-file", "table-file"} and item.get("path"):
+            kind = mtype.split("-", 1)[0]
+            media_batch.append(
+                (
+                    uid,
+                    key,
+                    step,
+                    kind,
+                    str(item["path"]),
+                    str(item.get("caption") or ""),
+                    int(item.get("width") or 0),
+                    int(item.get("height") or 0),
+                )
+            )
+        elif mtype == "images/separated" and isinstance(item.get("filenames"), list):
+            captions = item.get("captions") or []
+            for idx, rel in enumerate(item["filenames"]):
+                cap = str(captions[idx]) if idx < len(captions) and captions[idx] else ""
+                media_batch.append(
+                    (
+                        uid,
+                        key,
+                        step,
+                        "image",
+                        str(rel),
+                        cap,
+                        int(item.get("width") or 0),
+                        int(item.get("height") or 0),
+                    )
+                )
+
+    def _enrich_from_files_dir(
+        self,
+        uid: str,
+        files_dir: Path,
+        meta: dict[str, Any],
+        summary: dict[str, Any],
+        log_batch: list[tuple[Any, ...]],
+        media_batch: list[tuple[Any, ...]],
+    ) -> None:
+        meta_file = files_dir / "wandb-metadata.json"
+        if _safe_is_file(meta_file) and not meta["host"]:
+            try:
+                mdata = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(mdata, dict) and mdata.get("host"):
+                    meta["host"] = str(mdata["host"])
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        sum_file = files_dir / "wandb-summary.json"
+        if _safe_is_file(sum_file) and not summary:
+            try:
+                sdata = json.loads(sum_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(sdata, dict):
+                    for k, v in sdata.items():
+                        if not k.startswith("_wandb"):
+                            summary[k] = v
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        # Fallback stdout log if OutputRecord wasn't captured inside .wandb
+        out_log = files_dir / "output.log"
+        if not log_batch and self._log_seq.get(uid, 0) == 0 and _safe_is_file(out_log):
+            try:
+                text = out_log.read_text(encoding="utf-8", errors="replace")
+                for line in text.splitlines(keepends=True)[:2000]:
+                    seq = self._log_seq.get(uid, 0)
+                    self._log_seq[uid] = seq + 1
+                    log_batch.append((uid, seq, meta["start_time"], "stdout", line))
+            except OSError:
+                pass
+
+        media_dir = files_dir / "media"
+        if _safe_is_dir(media_dir):
+            try:
+                for root_s, _, fnames in os.walk(media_dir):
+                    for fname in sorted(fnames):
+                        fpath = Path(root_s) / fname
+                        ext = fpath.suffix.lower()
+                        if ext == ".json" and not fname.endswith(".table.json"):
+                            continue
+                        kind = MEDIA_EXTENSIONS.get(ext)
+                        if not kind:
+                            continue
+                        rel = fpath.relative_to(files_dir).as_posix()
+                        # Parse key & step from wandb naming convention: media/images/<key>_<step>_<hash>.png
+                        stem = fname[:-11] if fname.endswith(".table.json") else fpath.stem
+                        m = re.match(r"^(.+?)_(\d+)_[0-9a-fA-F]+$", stem)
+                        if m:
+                            key_name = m.group(1)
+                            step_num = int(m.group(2))
+                        else:
+                            key_name = stem
+                            step_num = 0
+                        media_batch.append((uid, key_name, step_num, kind, rel, "", 0, 0))
+            except OSError:
+                pass
+
+    # --- Query APIs ---
+
+    def list_runs(
+        self,
+        *,
+        project: str | None = None,
+        run_group: str | None = None,
+        uids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if project:
+                clauses.append("r.project = ?")
+                params.append(project)
+            if run_group:
+                clauses.append("r.run_group = ?")
+                params.append(run_group)
+            if uids:
+                placeholders = ",".join("?" for _ in uids)
+                clauses.append(f"(r.uid IN ({placeholders}) OR r.run_id IN ({placeholders}) OR r.name IN ({placeholders}))")
+                params.extend(uids)
+                params.extend(uids)
+                params.extend(uids)
+
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = self._conn.execute(
+                f"""
+                SELECT r.*,
+                    (SELECT COUNT(DISTINCT step) FROM scalars s WHERE s.run_uid = r.uid) AS num_steps,
+                    (SELECT COUNT(DISTINCT metric) FROM scalars s WHERE s.run_uid = r.uid) AS num_metrics,
+                    (SELECT COUNT(*) FROM media m WHERE m.run_uid = r.uid) AS num_media
+                FROM runs r
+                {where}
+                ORDER BY r.start_time DESC, r.name ASC
+                """,
+                params,
+            ).fetchall()
+
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                result.append(
+                    {
+                        "uid": row["uid"],
+                        "run_id": row["run_id"],
+                        "project": row["project"],
+                        "name": row["name"],
+                        "group": row["run_group"],
+                        "job_type": row["job_type"],
+                        "notes": row["notes"],
+                        "tags": json.loads(row["tags_json"]),
+                        "host": row["host"],
+                        "state": row["state"],
+                        "exit_code": row["exit_code"],
+                        "start_time": row["start_time"],
+                        "runtime": row["runtime"],
+                        "dir_path": row["dir_path"],
+                        "wandb_path": row["wandb_path"],
+                        "config": json.loads(row["config_json"]),
+                        "summary": json.loads(row["summary_json"]),
+                        "warnings": json.loads(row["warnings_json"]),
+                        "num_steps": int(row["num_steps"]),
+                        "num_metrics": int(row["num_metrics"]),
+                        "num_media": int(row["num_media"]),
+                    }
+                )
+            return result
+
+    def list_metrics(self, *, run_uids: list[str] | None = None, pattern: str | None = None) -> list[str]:
+        with self._lock:
+            if run_uids:
+                ph = ",".join("?" for _ in run_uids)
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT metric FROM scalars WHERE run_uid IN ({ph}) ORDER BY metric",
+                    run_uids,
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT DISTINCT metric FROM scalars ORDER BY metric").fetchall()
+            names = [r["metric"] for r in rows]
+        if pattern:
+            try:
+                rx = re.compile(pattern, re.IGNORECASE)
+                names = [m for m in names if rx.search(m)]
+            except re.error:
+                low = pattern.lower()
+                names = [m for m in names if low in m.lower()]
+        return names
+
+    def list_system_metrics(self, *, run_uids: list[str] | None = None) -> list[str]:
+        with self._lock:
+            if run_uids:
+                ph = ",".join("?" for _ in run_uids)
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT metric FROM sys_metrics WHERE run_uid IN ({ph}) ORDER BY metric",
+                    run_uids,
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT DISTINCT metric FROM sys_metrics ORDER BY metric").fetchall()
+            return [r["metric"] for r in rows]
+
+    def query_series(
+        self,
+        metrics: list[str],
+        *,
+        run_uids: list[str] | None = None,
+        x_axis: str = "step",
+        max_points: int = 800,
+    ) -> dict[str, dict[str, list[list[float]]]]:
+        """Return `{metric: {run_uid: [[x, y], ...]}}` with LTTB server-side downsampling."""
+        if not metrics:
+            return {}
+        x_col = {"step": "step", "runtime": "runtime", "timestamp": "ts"}.get(x_axis, "step")
+        out: dict[str, dict[str, list[list[float]]]] = {m: {} for m in metrics}
+
+        with self._lock:
+            mph = ",".join("?" for _ in metrics)
+            params: list[Any] = list(metrics)
+            run_clause = ""
+            if run_uids:
+                rph = ",".join("?" for _ in run_uids)
+                run_clause = f"AND run_uid IN ({rph})"
+                params.extend(run_uids)
+
+            rows = self._conn.execute(
+                f"SELECT run_uid, metric, {x_col} AS x, value FROM scalars "
+                f"WHERE metric IN ({mph}) {run_clause} ORDER BY run_uid, metric, step ASC",
+                params,
+            ).fetchall()
+
+        grouped: dict[tuple[str, str], list[tuple[float, float]]] = {}
+        for r in rows:
+            key = (r["metric"], r["run_uid"])
+            grouped.setdefault(key, []).append((float(r["x"]), float(r["value"])))
+
+        for (m, uid), pts in grouped.items():
+            reduced = lttb_downsample(pts, max_points) if max_points > 0 else pts
+            out[m][uid] = [[x, y] for x, y in reduced]
+        return out
+
+    def query_system_series(
+        self,
+        metrics: list[str],
+        *,
+        run_uids: list[str] | None = None,
+        max_points: int = 600,
+    ) -> dict[str, dict[str, list[list[float]]]]:
+        if not metrics:
+            return {}
+        out: dict[str, dict[str, list[list[float]]]] = {m: {} for m in metrics}
+        with self._lock:
+            mph = ",".join("?" for _ in metrics)
+            params: list[Any] = list(metrics)
+            run_clause = ""
+            if run_uids:
+                rph = ",".join("?" for _ in run_uids)
+                run_clause = f"AND run_uid IN ({rph})"
+                params.extend(run_uids)
+            rows = self._conn.execute(
+                f"SELECT run_uid, metric, idx, ts, value FROM sys_metrics "
+                f"WHERE metric IN ({mph}) {run_clause} ORDER BY run_uid, metric, idx ASC",
+                params,
+            ).fetchall()
+
+        grouped: dict[tuple[str, str], list[tuple[float, float]]] = {}
+        t0_map: dict[str, float] = {}
+        for r in rows:
+            uid = r["run_uid"]
+            ts = float(r["ts"])
+            if uid not in t0_map:
+                t0_map[uid] = ts
+            rel_s = max(0.0, ts - t0_map[uid]) if ts > 1e8 else float(r["idx"])
+            grouped.setdefault((r["metric"], uid), []).append((rel_s, float(r["value"])))
+
+        for (m, uid), pts in grouped.items():
+            reduced = lttb_downsample(pts, max_points) if max_points > 0 else pts
+            out[m][uid] = [[x, y] for x, y in reduced]
+        return out
+
+    def query_media(self, *, run_uids: list[str] | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if run_uids:
+                ph = ",".join("?" for _ in run_uids)
+                rows = self._conn.execute(
+                    f"SELECT * FROM media WHERE run_uid IN ({ph}) ORDER BY key, step, run_uid",
+                    run_uids,
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM media ORDER BY key, step, run_uid").fetchall()
+            return [dict(r) for r in rows]
+
+    def query_logs(self, run_uid: str, *, tail: int = 500) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT seq, ts, stream, line FROM logs WHERE run_uid = ? ORDER BY seq DESC LIMIT ?",
+                (run_uid, tail),
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    def resolve_media_path(self, run_uid: str, rel_path: str) -> Path | None:
+        """Safely resolve a media file inside a run's `files/` directory (blocks path traversal)."""
+        with self._lock:
+            row = self._conn.execute("SELECT dir_path FROM runs WHERE uid = ?", (run_uid,)).fetchone()
+        if row is None:
+            return None
+        files_root = (Path(row["dir_path"]) / "files").resolve()
+        candidate = (files_root / rel_path).resolve()
+        try:
+            candidate.relative_to(files_root)
+        except ValueError:
+            return None
+        if not _safe_is_file(candidate):
+            return None
+        return candidate
+
+
+# --- Minimal zero-dependency PNG generator + realistic `.wandb` demo builder ---
+
+
+def _make_demo_png(width: int, height: int, seed: int) -> bytes:
+    """Create a valid RGB PNG gradient + pattern image using only Python stdlib `zlib`."""
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)  # filter type None
+        for x in range(width):
+            r = (x * 4 + seed * 37) % 256
+            g = (y * 4 + seed * 61) % 256
+            b = ((x ^ y) * 3 + seed * 89) % 256
+            raw.extend((r, g, b))
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def generate_demo_runs(out_dir: Path, *, num_steps: int = 200) -> list[Path]:
+    """Generate 4 realistic offline `.wandb` runs with curves, system stats, images, tables & logs."""
+    wandb_dir = out_dir / "wandb"
+    wandb_dir.mkdir(parents=True, exist_ok=True)
+    specs = [
+        ("a1b2c3d4", "baseline-lr3e4", "baseline", 3e-4, 32, 1.00, 0.08, 11, 0),
+        ("e5f6a7b8", "baseline-lr1e4", "baseline", 1e-4, 32, 1.12, 0.06, 22, 0),
+        ("c9d0e1f2", "cosine-warmup-s1", "cosine-warmup", 5e-4, 64, 0.82, 0.05, 33, 0),
+        ("f3a4b5c6", "cosine-warmup-s2", "cosine-warmup", 5e-4, 64, 0.78, 0.04, 44, 0),
+    ]
+    created: list[Path] = []
+    base_ts = time.time() - 3600.0
+
+    for idx, (rid, name, group, lr, bs, loss_scale, noise_amp, seed, exit_code) in enumerate(specs):
+        rng = random.Random(seed)
+        rdir = wandb_dir / f"offline-run-20261229_220{idx}00-{rid}"
+        files_dir = rdir / "files"
+        img_dir = files_dir / "media" / "images"
+        tbl_dir = files_dir / "media" / "table"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        tbl_dir.mkdir(parents=True, exist_ok=True)
+
+        wpath = rdir / f"run-{rid}.wandb"
+        writer = WandbWriter(wpath)
+        t0 = base_ts + idx * 420.0
+        writer.write_run(
+            run_id=rid,
+            project="vla-pretrain-demo",
+            display_name=name,
+            run_group=group,
+            job_type="train",
+            notes=f"Synthetic offline demo run ({group}, lr={lr}, bs={bs})",
+            tags=["demo", group, f"bs{bs}"],
+            host="workstation-01",
+            start_time=t0,
+            config={
+                "lr": lr,
+                "batch_size": bs,
+                "scheduler": "cosine" if "cosine" in group else "constant",
+                "warmup_steps": 25 if "cosine" in group else 0,
+                "seed": seed,
+                "model": {"arch": "vit-base", "layers": 12, "dropout": 0.1},
+            },
+        )
+        writer.write_output(f"[init] starting {name} (lr={lr}, bs={bs})\n", timestamp=t0)
+
+        best_eval = 0.0
+        for step in range(num_steps):
+            frac = step / max(1, num_steps - 1)
+            cur_lr = (
+                lr * (0.5 * (1.0 + math.cos(math.pi * frac)))
+                if "cosine" in group
+                else lr
+            )
+            train_loss = loss_scale * (2.2 * math.exp(-3.4 * frac) + 0.18) + rng.gauss(0, noise_amp)
+            train_loss = max(0.05, train_loss)
+            train_acc = min(0.99, 0.25 + 0.70 * (1.0 - math.exp(-3.2 * frac)) / loss_scale + rng.gauss(0, 0.015))
+            grad_norm = max(0.05, 1.8 * math.exp(-2.0 * frac) + abs(rng.gauss(0, 0.12)))
+            rt = step * 1.45
+            row: dict[str, Any] = {
+                "_step": step,
+                "_runtime": rt,
+                "_timestamp": t0 + rt,
+                "train/loss": round(train_loss, 5),
+                "train/acc": round(train_acc, 5),
+                "train/grad_norm": round(grad_norm, 5),
+                "optim/lr": round(cur_lr, 8),
+            }
+            if step % 10 == 0 or step == num_steps - 1:
+                eval_loss = train_loss * (1.08 if "cosine" in group else 1.18) + rng.gauss(0, 0.02)
+                eval_acc = min(0.98, train_acc - (0.02 if "cosine" in group else 0.05) + rng.gauss(0, 0.008))
+                best_eval = max(best_eval, eval_acc)
+                row["eval/loss"] = round(max(0.05, eval_loss), 5)
+                row["eval/acc"] = round(eval_acc, 5)
+
+            if step in {0, num_steps // 2, num_steps - 1}:
+                img_name = f"samples_{step}_{seed:02x}a1.png"
+                (img_dir / img_name).write_bytes(_make_demo_png(64, 48, seed + step))
+                row["media/samples"] = {
+                    "_type": "image-file",
+                    "path": f"media/images/{img_name}",
+                    "caption": f"{name} @ step {step}",
+                    "width": 64,
+                    "height": 48,
+                }
+
+            writer.write_history(row, step=step)
+
+            if step % 8 == 0:
+                writer.write_stats(
+                    {
+                        "gpu.0.gpu": round(84.0 + rng.uniform(-6, 10), 1),
+                        "gpu.0.memory": round(68.0 + idx * 3 + rng.uniform(-2, 2), 1),
+                        "cpu": round(32.0 + rng.uniform(-5, 8), 1),
+                        "memory": round(41.0 + rng.uniform(-1, 2), 1),
+                    },
+                    timestamp=t0 + rt,
+                )
+
+            if step % 50 == 0:
+                writer.write_output(
+                    f"[step {step:04d}] loss={train_loss:.4f} acc={train_acc:.4f} lr={cur_lr:.2e}\n",
+                    timestamp=t0 + rt,
+                )
+
+        # Write evaluation table JSON
+        tbl_name = f"eval_preds_{num_steps - 1}_{seed:02x}b2.table.json"
+        (tbl_dir / tbl_name).write_text(
+            json.dumps(
+                {
+                    "columns": ["sample_id", "task", "pred_score", "passed"],
+                    "data": [
+                        [1, "pick_cube", round(best_eval, 3), True],
+                        [2, "scan_barcode", round(best_eval - 0.04, 3), True],
+                        [3, "place_bag", round(best_eval - 0.11, 3), best_eval > 0.85],
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        writer.write_summary({"best_eval_acc": round(best_eval, 5), "final_loss": round(train_loss, 5)})
+        writer.write_exit(exit_code=exit_code, runtime=int(num_steps * 1.45))
+        writer.flush()
+        created.append(wpath)
+
+    return created
