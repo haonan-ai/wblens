@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import socket
 import sys
 import webbrowser
 from pathlib import Path
@@ -27,6 +28,28 @@ def _fmt_runtime(sec: float) -> str:
     if sec < 3600:
         return f"{int(sec // 60)}m{int(sec % 60):02d}s"
     return f"{sec / 3600:.1f}h"
+
+
+def _fmt_val(v: Any) -> str:
+    if v is None:
+        return "-"
+    if isinstance(v, float):
+        a = abs(v)
+        if a == 0:
+            return "0"
+        if a >= 1e5 or a < 1e-3:
+            return f"{v:.3e}"
+        return f"{v:.5g}"
+    return str(v)
+
+
+def _resolve_cache_db(root: Path, cache_arg: str | None) -> str:
+    if not cache_arg:
+        return ":memory:"
+    if cache_arg == "auto":
+        base = root if root.is_dir() else root.parent
+        return str((base / ".wblens_cache.sqlite").resolve())
+    return str(Path(cache_arg).expanduser().resolve())
 
 
 def _cmd_ls(args: argparse.Namespace) -> int:
@@ -113,22 +136,82 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_watch(args: argparse.Namespace) -> int:
+def _cmd_diff(args: argparse.Namespace) -> int:
     root = Path(args.path).expanduser()
     store = RunStore(root)
+    try:
+        store.scan()
+        try:
+            diff = store.diff_runs(args.run_a, args.run_b)
+        except KeyError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    finally:
+        store.close()
+
+    if args.json:
+        print(json.dumps(diff, ensure_ascii=False, indent=2))
+        return 0
+
+    ra, rb = diff["run_a"], diff["run_b"]
+    print(f"A: {ra['name']} ({ra['run_id']}, {ra['steps']} steps, {ra['state']})")
+    print(f"B: {rb['name']} ({rb['run_id']}, {rb['steps']} steps, {rb['state']})")
+
+    print(f"\nConfig Differences ({len(diff['config_diff'])}):")
+    if diff["config_diff"]:
+        print(f"  {'KEY':<28} {'A':<22} {'B':<22}")
+        print("  " + "-" * 72)
+        for row in diff["config_diff"]:
+            print(f"  {row['key'][:28]:<28} {_fmt_val(row['a'])[:22]:<22} {_fmt_val(row['b'])[:22]:<22}")
+    else:
+        print("  (identical configs)")
+
+    print(f"\nScalar Metrics ({len(diff['metrics_diff'])}):")
+    if diff["metrics_diff"]:
+        print(f"  {'METRIC':<26} {'A (last)':>12} {'B (last)':>12} {'DELTA':>12} {'CHANGE':>10}")
+        print("  " + "-" * 76)
+        for row in diff["metrics_diff"]:
+            delta_s = _fmt_val(row["delta"]) if row["delta"] is not None else "-"
+            pct_s = f"{row['pct_change']:+.1f}%" if row["pct_change"] is not None else "-"
+            print(
+                f"  {row['metric'][:26]:<26} "
+                f"{_fmt_val(row['a_last']):>12} "
+                f"{_fmt_val(row['b_last']):>12} "
+                f"{delta_s:>12} "
+                f"{pct_s:>10}"
+            )
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    root = Path(args.path).expanduser()
+    host = "0.0.0.0" if args.allow_lan else args.host
+    db_path = _resolve_cache_db(root, args.cache)
+    store = RunStore(root, db_path=db_path)
     stats = store.scan()
     server = create_server(
         store,
-        host=args.host,
+        host=host,
         port=args.port,
         poll_interval_s=args.interval,
     )
     actual_port = server.server_address[1]
-    url = f"http://{args.host}:{actual_port}"
-    print(f"wblens v{__version__} serving {stats['total_runs']} run(s) from {root.resolve()}")
-    print(f"Dashboard: {url}  (press Ctrl+C to stop)")
+    local_url = f"http://127.0.0.1:{actual_port}"
+    print(
+        f"wblens v{__version__} serving {stats['total_runs']} run(s) "
+        f"from {root.resolve()} (scanned in {stats['scan_ms']:.1f} ms)"
+    )
+    if db_path != ":memory:":
+        print(f"SQLite cache: {db_path}")
+    print(f"Local URL: {local_url}  (press Ctrl+C to stop)")
+    if host == "0.0.0.0":
+        try:
+            lan_ip = socket.gethostbyname(socket.gethostname())
+            print(f"LAN URL:   http://{lan_ip}:{actual_port}")
+        except OSError:
+            pass
     if args.open:
-        webbrowser.open(url)
+        webbrowser.open(local_url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -215,8 +298,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch = sub.add_parser("watch", help="Start live local Web dashboard for offline .wandb runs")
     p_watch.add_argument("path", nargs="?", default=".", help="Directory containing wandb/ or offline-run-* (default: .)")
     p_watch.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    p_watch.add_argument("--allow-lan", action="store_true", help="Bind 0.0.0.0 so teammates on LAN can view")
     p_watch.add_argument("--port", type=int, default=8765, help="Port to listen on (default: 8765)")
     p_watch.add_argument("--interval", type=int, default=3, help="Auto-refresh interval in seconds, 0 to disable (default: 3)")
+    p_watch.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto' for <root>/.wblens_cache.sqlite")
     p_watch.add_argument("--open", action="store_true", help="Open dashboard in default browser")
     p_watch.set_defaults(func=_cmd_watch)
 
@@ -232,6 +317,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--tail", type=int, default=40, help="Show last N log chunks (default: 40)")
     p_ins.add_argument("--json", action="store_true", help="Emit JSON output")
     p_ins.set_defaults(func=_cmd_inspect)
+
+    p_diff = sub.add_parser("diff", help="Compare hyperparameters and metrics between two offline runs in terminal")
+    p_diff.add_argument("run_a", help="Run A id, name, or uid")
+    p_diff.add_argument("run_b", help="Run B id, name, or uid")
+    p_diff.add_argument("--path", default=".", help="Root path to scan (default: .)")
+    p_diff.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_diff.set_defaults(func=_cmd_diff)
 
     p_exp = sub.add_parser("export", help="Export a single-file self-contained interactive HTML report")
     p_exp.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")

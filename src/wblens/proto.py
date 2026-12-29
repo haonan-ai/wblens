@@ -1,7 +1,8 @@
 """Pure-Python stdlib Protobuf wire decoder & encoder for .wandb and TFRecord/tfevents.
 
-Zero third-party dependencies. Handles all wire types (varint, 64-bit, length-delimited,
-32-bit), zigzag signed integers, and wandb_internal.proto Record messages cleanly.
+Zero third-party dependencies. Optimized hot paths for single-byte varints and
+wandb_internal.proto Record decoding (including Run, History, Summary, Config,
+Stats, Output/OutputRaw, Files, Alert, Exit, and Header records).
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any
 
-# Protobuf wire types
 WIRE_VARINT = 0
 WIRE_64BIT = 1
 WIRE_LEN = 2
@@ -25,15 +25,21 @@ class ProtoDecodeError(ValueError):
 
 
 def read_varint(buf: bytes | memoryview, pos: int) -> tuple[int, int]:
-    """Decode an unsigned base-128 varint starting at `pos`."""
-    result = 0
-    shift = 0
+    """Decode an unsigned base-128 varint starting at `pos` (fast path for 1-byte values)."""
     end = len(buf)
+    if pos >= end:
+        raise ProtoDecodeError("Truncated varint")
+    b = buf[pos]
+    pos += 1
+    if b < 0x80:
+        return b, pos
+    result = b & 0x7F
+    shift = 7
     while pos < end:
         b = buf[pos]
         pos += 1
         result |= (b & 0x7F) << shift
-        if not (b & 0x80):
+        if b < 0x80:
             return result, pos
         shift += 7
         if shift > 70:
@@ -54,37 +60,63 @@ def to_signed_int64(n: int) -> int:
 
 def iter_fields(data: bytes | memoryview) -> list[tuple[int, int, Any]]:
     """Decode top-level protobuf fields into a list of (field_number, wire_type, raw_value)."""
-    view = memoryview(data)
+    view = memoryview(data) if not isinstance(data, memoryview) else data
     pos = 0
     end = len(view)
     fields: list[tuple[int, int, Any]] = []
+    append = fields.append
     while pos < end:
-        tag, pos = read_varint(view, pos)
+        b = view[pos]
+        pos += 1
+        if b < 0x80:
+            tag = b
+        else:
+            tag = b & 0x7F
+            shift = 7
+            while True:
+                if pos >= end:
+                    raise ProtoDecodeError("Truncated varint tag")
+                b = view[pos]
+                pos += 1
+                tag |= (b & 0x7F) << shift
+                if b < 0x80:
+                    break
+                shift += 7
+                if shift > 70:
+                    raise ProtoDecodeError("Varint overflow")
+
         field_num = tag >> 3
         wire_type = tag & 0x07
         if field_num == 0:
             raise ProtoDecodeError("Invalid field number 0")
-        if wire_type == WIRE_VARINT:
+
+        if wire_type == WIRE_LEN:
+            if pos >= end:
+                raise ProtoDecodeError("Truncated length varint")
+            lb = view[pos]
+            pos += 1
+            if lb < 0x80:
+                length = lb
+            else:
+                length, pos = read_varint(view, pos - 1)
+            if length < 0 or pos + length > end:
+                raise ProtoDecodeError("Truncated length-delimited field")
+            append((field_num, WIRE_LEN, bytes(view[pos : pos + length])))
+            pos += length
+        elif wire_type == WIRE_VARINT:
             val, pos = read_varint(view, pos)
-            fields.append((field_num, wire_type, val))
+            append((field_num, WIRE_VARINT, val))
         elif wire_type == WIRE_64BIT:
             if pos + 8 > end:
                 raise ProtoDecodeError("Truncated 64-bit field")
-            fields.append((field_num, wire_type, bytes(view[pos : pos + 8])))
+            append((field_num, WIRE_64BIT, bytes(view[pos : pos + 8])))
             pos += 8
-        elif wire_type == WIRE_LEN:
-            length, pos = read_varint(view, pos)
-            if length < 0 or pos + length > end:
-                raise ProtoDecodeError("Truncated length-delimited field")
-            fields.append((field_num, wire_type, bytes(view[pos : pos + length])))
-            pos += length
         elif wire_type == WIRE_32BIT:
             if pos + 4 > end:
                 raise ProtoDecodeError("Truncated 32-bit field")
-            fields.append((field_num, wire_type, bytes(view[pos : pos + 4])))
+            append((field_num, WIRE_32BIT, bytes(view[pos : pos + 4])))
             pos += 4
         elif wire_type == WIRE_START_GROUP:
-            # Skip deprecated group until matching END_GROUP
             depth = 1
             while depth > 0 and pos < end:
                 gtag, pos = read_varint(view, pos)
@@ -109,13 +141,15 @@ def iter_fields(data: bytes | memoryview) -> list[tuple[int, int, Any]]:
     return fields
 
 
-# --- Protobuf wire encoder helpers (used for demo .wandb generation & TensorBoard tfevents) ---
+# --- Protobuf wire encoder helpers ---
 
 
 def encode_varint(val: int) -> bytes:
     """Encode an integer as unsigned 64-bit base-128 varint."""
     if val < 0:
         val &= 0xFFFFFFFFFFFFFFFF
+    if val < 0x80:
+        return bytes((val,))
     out = bytearray()
     while True:
         byte = val & 0x7F
@@ -157,6 +191,13 @@ def _decode_str(raw: bytes) -> str:
 def _parse_json_value(raw_json: str) -> Any:
     if not raw_json:
         return None
+    # Fast path for common float/int JSON tokens inside high-frequency HistoryRecord
+    c0 = raw_json[0]
+    if c0 in "0123456789-":
+        try:
+            return int(raw_json) if ("." not in raw_json and "e" not in raw_json and "E" not in raw_json) else float(raw_json)
+        except ValueError:
+            pass
     try:
         return json.loads(raw_json)
     except (json.JSONDecodeError, ValueError):
@@ -189,7 +230,6 @@ def _decode_kv_item(data: bytes) -> tuple[str, Any]:
             nested_key.append(_decode_str(val))
         elif fnum == 16 and wt == WIRE_LEN:
             value_json = _decode_str(val)
-        # Newer wandb typed HistoryItem fields (fallback when value_json omitted)
         elif fnum == 3 and wt == WIRE_VARINT:
             typed_val = None
             has_typed = True
@@ -217,22 +257,7 @@ def _decode_kv_item(data: bytes) -> tuple[str, Any]:
     return full_key, None
 
 
-def _decode_config_record(data: bytes) -> tuple[dict[str, Any], list[str]]:
-    updates: dict[str, Any] = {}
-    removes: list[str] = []
-    for fnum, wt, val in iter_fields(data):
-        if fnum == 1 and wt == WIRE_LEN:
-            k, v = _decode_kv_item(val)
-            if k:
-                updates[k] = v
-        elif fnum == 2 and wt == WIRE_LEN:
-            k, _ = _decode_kv_item(val)
-            if k:
-                removes.append(k)
-    return updates, removes
-
-
-def _decode_summary_record(data: bytes) -> tuple[dict[str, Any], list[str]]:
+def _decode_kv_record(data: bytes) -> tuple[dict[str, Any], list[str]]:
     updates: dict[str, Any] = {}
     removes: list[str] = []
     for fnum, wt, val in iter_fields(data):
@@ -265,8 +290,58 @@ def decode_wandb_record(data: bytes) -> ParsedRecord | None:
     for fnum, wt, val in iter_fields(data):
         if fnum == 1 and wt == WIRE_VARINT:
             rec_num = to_signed_int64(val)
+        elif fnum == 2 and wt == WIRE_LEN:
+            # HistoryRecord (most frequent — checked first)
+            kind = "history"
+            items: dict[str, Any] = {}
+            step_num: int | None = None
+            rel_ms: int | None = None
+            for hf, hwt, hval in iter_fields(val):
+                if hf == 1 and hwt == WIRE_LEN:
+                    k, v = _decode_kv_item(hval)
+                    if k:
+                        items[k] = v
+                elif hf == 2 and hwt == WIRE_LEN:
+                    for sf, swt, sval in iter_fields(hval):
+                        if sf == 1 and swt == WIRE_VARINT:
+                            step_num = to_signed_int64(sval)
+                elif hf == 3 and hwt == WIRE_VARINT:
+                    rel_ms = to_signed_int64(hval)
+            payload = {"items": items, "step": step_num, "relative_time_ms": rel_ms}
+        elif fnum == 3 and wt == WIRE_LEN:
+            kind = "summary"
+            upd, rem = _decode_kv_record(val)
+            payload = {"update": upd, "remove": rem}
+        elif fnum == 7 and wt == WIRE_LEN:
+            kind = "stats"
+            ts = 0.0
+            items = {}
+            for sf, swt, sval in iter_fields(val):
+                if sf == 2 and swt == WIRE_LEN:
+                    ts = _decode_timestamp(sval)
+                elif sf == 3 and swt == WIRE_LEN:
+                    k, v = _decode_kv_item(sval)
+                    if k:
+                        items[k] = v
+            payload = {"timestamp": ts, "items": items}
+        elif fnum in (4, 13) and wt == WIRE_LEN:
+            kind = "output"
+            out_type = 2
+            ts = 0.0
+            line = ""
+            for of, owt, oval in iter_fields(val):
+                if of == 1 and owt == WIRE_VARINT:
+                    out_type = oval
+                elif of == 2 and owt == WIRE_LEN:
+                    ts = _decode_timestamp(oval)
+                elif of == 3 and owt == WIRE_LEN:
+                    line = _decode_str(oval)
+            payload = {"stream": "stderr" if out_type == 1 else "stdout", "timestamp": ts, "line": line}
+        elif fnum == 5 and wt == WIRE_LEN:
+            kind = "config"
+            upd, rem = _decode_kv_record(val)
+            payload = {"update": upd, "remove": rem}
         elif fnum == 17 and wt == WIRE_LEN:
-            # RunRecord
             kind = "run"
             run_info: dict[str, Any] = {"tags": [], "config": {}, "summary": {}}
             for rf, rwt, rval in iter_fields(val):
@@ -277,10 +352,10 @@ def decode_wandb_record(data: bytes) -> ParsedRecord | None:
                 elif rf == 3 and rwt == WIRE_LEN:
                     run_info["project"] = _decode_str(rval)
                 elif rf == 4 and rwt == WIRE_LEN:
-                    upd, _ = _decode_config_record(rval)
+                    upd, _ = _decode_kv_record(rval)
                     run_info["config"].update(upd)
                 elif rf == 5 and rwt == WIRE_LEN:
-                    upd, _ = _decode_summary_record(rval)
+                    upd, _ = _decode_kv_record(rval)
                     run_info["summary"].update(upd)
                 elif rf == 6 and rwt == WIRE_LEN:
                     run_info["run_group"] = _decode_str(rval)
@@ -299,73 +374,7 @@ def decode_wandb_record(data: bytes) -> ParsedRecord | None:
                 elif rf == 17 and rwt == WIRE_LEN:
                     run_info["start_time"] = _decode_timestamp(rval)
             payload = run_info
-        elif fnum == 2 and wt == WIRE_LEN:
-            # HistoryRecord
-            kind = "history"
-            items: dict[str, Any] = {}
-            step_num: int | None = None
-            rel_ms: int | None = None
-            for hf, hwt, hval in iter_fields(val):
-                if hf == 1 and hwt == WIRE_LEN:
-                    k, v = _decode_kv_item(hval)
-                    if k:
-                        items[k] = v
-                elif hf == 2 and hwt == WIRE_LEN:
-                    for sf, swt, sval in iter_fields(hval):
-                        if sf == 1 and swt == WIRE_VARINT:
-                            step_num = to_signed_int64(sval)
-                elif hf == 3 and hwt == WIRE_VARINT:
-                    rel_ms = to_signed_int64(hval)
-            payload = {"items": items, "step": step_num, "relative_time_ms": rel_ms}
-        elif fnum == 3 and wt == WIRE_LEN:
-            # SummaryRecord
-            kind = "summary"
-            upd, rem = _decode_summary_record(val)
-            payload = {"update": upd, "remove": rem}
-        elif fnum == 5 and wt == WIRE_LEN:
-            # ConfigRecord
-            kind = "config"
-            upd, rem = _decode_config_record(val)
-            payload = {"update": upd, "remove": rem}
-        elif fnum == 7 and wt == WIRE_LEN:
-            # StatsRecord
-            kind = "stats"
-            ts = 0.0
-            items = {}
-            for sf, swt, sval in iter_fields(val):
-                if sf == 2 and swt == WIRE_LEN:
-                    ts = _decode_timestamp(sval)
-                elif sf == 3 and swt == WIRE_LEN:
-                    k, v = _decode_kv_item(sval)
-                    if k:
-                        items[k] = v
-            payload = {"timestamp": ts, "items": items}
-        elif fnum in (4, 13) and wt == WIRE_LEN:
-            # OutputRecord / OutputRawRecord
-            kind = "output"
-            out_type = 2  # STDOUT default
-            ts = 0.0
-            line = ""
-            for of, owt, oval in iter_fields(val):
-                if of == 1 and owt == WIRE_VARINT:
-                    out_type = oval
-                elif of == 2 and owt == WIRE_LEN:
-                    ts = _decode_timestamp(oval)
-                elif of == 3 and owt == WIRE_LEN:
-                    line = _decode_str(oval)
-            payload = {"stream": "stderr" if out_type == 1 else "stdout", "timestamp": ts, "line": line}
-        elif fnum == 6 and wt == WIRE_LEN:
-            # FilesRecord
-            kind = "files"
-            paths: list[str] = []
-            for ff, fwt, fval in iter_fields(val):
-                if ff == 1 and fwt == WIRE_LEN:
-                    for pff, pfwt, pfval in iter_fields(fval):
-                        if pff == 1 and pfwt == WIRE_LEN:
-                            paths.append(_decode_str(pfval))
-            payload = {"paths": paths}
         elif fnum == 18 and wt == WIRE_LEN:
-            # RunExitRecord
             kind = "exit"
             exit_code = 0
             runtime = 0
@@ -378,8 +387,30 @@ def decode_wandb_record(data: bytes) -> ParsedRecord | None:
                 elif ef == 4 and ewt == WIRE_VARINT:
                     rel_ms = to_signed_int64(eval_)
             payload = {"exit_code": exit_code, "runtime": runtime, "relative_time_ms": rel_ms}
+        elif fnum == 6 and wt == WIRE_LEN:
+            kind = "files"
+            paths: list[str] = []
+            for ff, fwt, fval in iter_fields(val):
+                if ff == 1 and fwt == WIRE_LEN:
+                    for pff, pfwt, pfval in iter_fields(fval):
+                        if pff == 1 and pfwt == WIRE_LEN:
+                            paths.append(_decode_str(pfval))
+            payload = {"paths": paths}
+        elif fnum == 10 and wt == WIRE_LEN:
+            # AlertRecord -> surface as log line
+            kind = "output"
+            title = ""
+            text = ""
+            level = "INFO"
+            for af, awt, aval in iter_fields(val):
+                if af == 1 and awt == WIRE_LEN:
+                    title = _decode_str(aval)
+                elif af == 2 and awt == WIRE_LEN:
+                    text = _decode_str(aval)
+                elif af == 3 and awt == WIRE_LEN:
+                    level = _decode_str(aval)
+            payload = {"stream": "stderr", "timestamp": 0.0, "line": f"[ALERT/{level}] {title}: {text}\n"}
         elif fnum == 21 and wt == WIRE_LEN:
-            # HeaderRecord
             kind = "header"
             payload = {}
 

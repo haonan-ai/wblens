@@ -1,4 +1,4 @@
-"""SQLite incremental run indexer, LTTB downsampler, media scanner, and demo generator."""
+"""SQLite incremental run indexer, LTTB downsampler, media reassembler, run diff, and demo generator."""
 
 from __future__ import annotations
 
@@ -13,11 +13,12 @@ import struct
 import threading
 import time
 import zlib
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .datastore import WandbWriter, read_wandb_records
+
+SCHEMA_VERSION = 2
 
 MEDIA_EXTENSIONS: dict[str, str] = {
     ".png": "image",
@@ -33,6 +34,11 @@ MEDIA_EXTENSIONS: dict[str, str] = {
     ".ogg": "audio",
     ".json": "table",
 }
+
+MEDIA_TYPE_PREFIXES = frozenset({"image-file", "video-file", "audio-file", "table-file", "images/separated"})
+MEDIA_META_SUFFIXES = frozenset(
+    {"_type", "path", "caption", "width", "height", "size", "format", "sha256", "ncols", "nrows", "count", "fps", "filenames", "captions", "artifact_path"}
+)
 
 
 def _safe_is_file(p: Path) -> bool:
@@ -67,7 +73,6 @@ def lttb_downsample(
     a = 0
 
     for i in range(threshold - 2):
-        # Average point for next bucket
         avg_start = int(math.floor((i + 1) * bucket_size)) + 1
         avg_end = int(math.floor((i + 2) * bucket_size)) + 1
         if avg_end > n:
@@ -81,7 +86,6 @@ def lttb_downsample(
         avg_x /= avg_len
         avg_y /= avg_len
 
-        # Current bucket range
         range_offs = int(math.floor(i * bucket_size)) + 1
         range_to = int(math.floor((i + 1) * bucket_size)) + 1
         if range_to >= n:
@@ -112,13 +116,56 @@ def _flatten_dict(d: dict[str, Any], prefix: str = "") -> dict[str, Any]:
             continue
         full = f"{prefix}.{k}" if prefix else str(k)
         if isinstance(v, dict) and v and "value" in v and len(v) <= 2 and "desc" in v:
-            # Older wandb config.yaml format: {lr: {desc: null, value: 0.001}}
             out[full] = v["value"]
         elif isinstance(v, dict) and v and not any(x in v for x in ("_type", "path", "sha256")):
             out.update(_flatten_dict(v, full))
         else:
             out[full] = v
     return out
+
+
+def _parse_simple_config_yaml(text: str) -> dict[str, Any]:
+    """Minimal zero-dependency parser for legacy `files/config.yaml` (`key:\\n  value: ...`)."""
+    out: dict[str, Any] = {}
+    cur_key: str | None = None
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if indent == 0 and ":" in stripped:
+            k, rest = stripped.split(":", 1)
+            k = k.strip().strip("\"'")
+            rest = rest.strip()
+            if k in {"wandb_version", "_wandb"}:
+                cur_key = None
+                continue
+            if rest:
+                out[k] = _coerce_yaml_scalar(rest)
+                cur_key = None
+            else:
+                cur_key = k
+        elif indent >= 2 and cur_key and stripped.startswith("value:"):
+            val_s = stripped.split(":", 1)[1].strip()
+            if val_s:
+                out[cur_key] = _coerce_yaml_scalar(val_s)
+    return out
+
+
+def _coerce_yaml_scalar(val_s: str) -> Any:
+    low = val_s.lower()
+    if low in {"null", "~", "none"}:
+        return None
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if (val_s.startswith('"') and val_s.endswith('"')) or (val_s.startswith("'") and val_s.endswith("'")):
+        return val_s[1:-1]
+    try:
+        return int(val_s) if ("." not in val_s and "e" not in low) else float(val_s)
+    except ValueError:
+        return val_s
 
 
 def discover_wandb_files(root: Path, *, max_depth: int = 4) -> list[Path]:
@@ -154,7 +201,6 @@ def discover_wandb_files(root: Path, *, max_depth: int = 4) -> list[Path]:
             if name in {".git", "__pycache__", "node_modules", ".venv", "venv"}:
                 continue
             if name == "latest-run" and entry.is_symlink():
-                # Skip symlink alias; real directory will be discovered directly
                 continue
             if _safe_is_file(entry) and name.endswith(".wandb"):
                 _register(entry)
@@ -172,49 +218,42 @@ def _uid_for_path(wandb_path: Path) -> str:
     return f"{safe_stem}-{h}"
 
 
-@dataclass(slots=True)
-class RunMeta:
-    uid: str
-    run_id: str
-    project: str
-    name: str
-    run_group: str
-    job_type: str
-    notes: str
-    tags: list[str]
-    host: str
-    state: str
-    exit_code: int | None
-    start_time: float
-    runtime: float
-    dir_path: str
-    wandb_path: str
-    config: dict[str, Any] = field(default_factory=dict)
-    summary: dict[str, Any] = field(default_factory=dict)
-    warnings: list[str] = field(default_factory=list)
-    num_steps: int = 0
-    num_metrics: int = 0
-
-
 class RunStore:
     """Thread-safe SQLite store incrementally indexing `.wandb` runs from a root directory."""
 
     def __init__(self, root: Path, *, db_path: str = ":memory:") -> None:
         self.root = root.resolve()
+        self.db_path = db_path
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._auto_steps: dict[str, int] = {}
         self._sys_idx: dict[str, int] = {}
         self._log_seq: dict[str, int] = {}
+        self._last_scan_ms: float = 0.0
+        self._last_scan_ts: float = 0.0
         self._init_schema()
 
     def _init_schema(self) -> None:
         with self._lock:
+            ver = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if ver != SCHEMA_VERSION:
+                self._conn.executescript(
+                    """
+                    DROP TABLE IF EXISTS runs;
+                    DROP TABLE IF EXISTS scalars;
+                    DROP TABLE IF EXISTS sys_metrics;
+                    DROP TABLE IF EXISTS logs;
+                    DROP TABLE IF EXISTS media;
+                    """
+                )
             self._conn.executescript(
-                """
+                f"""
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=NORMAL;
+                PRAGMA temp_store=MEMORY;
+                PRAGMA cache_size=-32000;
+                PRAGMA user_version={SCHEMA_VERSION};
 
                 CREATE TABLE IF NOT EXISTS runs (
                     uid TEXT PRIMARY KEY,
@@ -249,6 +288,7 @@ class RunStore:
                     value REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_scalars_rm ON scalars(run_uid, metric, step);
+                CREATE INDEX IF NOT EXISTS idx_scalars_rs ON scalars(run_uid, step);
                 CREATE INDEX IF NOT EXISTS idx_scalars_m ON scalars(metric);
 
                 CREATE TABLE IF NOT EXISTS sys_metrics (
@@ -283,19 +323,45 @@ class RunStore:
                 """
             )
             self._conn.commit()
+            # Hydrate incremental counters when resuming from a persistent cache DB
+            for r in self._conn.execute(
+                "SELECT run_uid, COALESCE(MAX(step), -1) AS mx FROM scalars GROUP BY run_uid"
+            ).fetchall():
+                self._auto_steps[r["run_uid"]] = int(r["mx"]) + 1
+            for r in self._conn.execute(
+                "SELECT run_uid, COALESCE(MAX(idx), -1) AS mx FROM sys_metrics GROUP BY run_uid"
+            ).fetchall():
+                self._sys_idx[r["run_uid"]] = int(r["mx"]) + 1
+            for r in self._conn.execute(
+                "SELECT run_uid, COALESCE(MAX(seq), -1) AS mx FROM logs GROUP BY run_uid"
+            ).fetchall():
+                self._log_seq[r["run_uid"]] = int(r["mx"]) + 1
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
-    def scan(self) -> dict[str, int]:
-        """Discover and incrementally index all `.wandb` runs under `self.root`."""
+    def scan(self) -> dict[str, Any]:
+        """Discover, prune deleted runs, and incrementally index all `.wandb` runs under `self.root`."""
+        t0 = time.perf_counter()
         files = discover_wandb_files(self.root)
         indexed = 0
         updated = 0
+        pruned = 0
         now = time.time()
+        discovered_uids = {_uid_for_path(f) for f in files}
 
         with self._lock:
+            # Prune runs whose .wandb files were deleted from disk
+            existing_uids = {r["uid"] for r in self._conn.execute("SELECT uid FROM runs").fetchall()}
+            for gone_uid in existing_uids - discovered_uids:
+                self._clear_run_data(gone_uid)
+                self._conn.execute("DELETE FROM runs WHERE uid = ?", (gone_uid,))
+                self._auto_steps.pop(gone_uid, None)
+                self._sys_idx.pop(gone_uid, None)
+                self._log_seq.pop(gone_uid, None)
+                pruned += 1
+
             for wandb_file in files:
                 try:
                     st = wandb_file.stat()
@@ -315,7 +381,6 @@ class RunStore:
                     continue
 
                 if row is None or st.st_size < row["size"]:
-                    # Fresh run or rewritten file
                     self._clear_run_data(uid)
                     start_offset = 0
                     meta: dict[str, Any] = {
@@ -371,6 +436,7 @@ class RunStore:
                 sys_batch: list[tuple[Any, ...]] = []
                 log_batch: list[tuple[Any, ...]] = []
                 media_batch: list[tuple[Any, ...]] = []
+                media_prefixes_seen: set[str] = set()
 
                 for rec in records:
                     p = rec.payload
@@ -405,8 +471,11 @@ class RunStore:
                             config.pop(rem, None)
                     elif rec.kind == "summary":
                         for k, v in p.get("update", {}).items():
-                            if not k.startswith("_wandb"):
-                                summary[k] = v
+                            if k.startswith("_wandb"):
+                                continue
+                            if "." in k and k.rsplit(".", 1)[0] in media_prefixes_seen:
+                                continue
+                            summary[k] = v
                         for rem in p.get("remove", []):
                             summary.pop(rem, None)
                     elif rec.kind == "history":
@@ -432,9 +501,28 @@ class RunStore:
                         ts_raw = items.get("_timestamp")
                         ts_val = float(ts_raw) if _is_finite_number(ts_raw) else (float(meta["start_time"]) + rt_val)
 
+                        # Reassemble flattened media items from modern wandb 0.20–0.32+ (e.g. `media/img._type`)
+                        flat_media_prefixes: set[str] = set()
+                        for k, v in items.items():
+                            if k.endswith("._type") and str(v) in MEDIA_TYPE_PREFIXES:
+                                pref = k[: -len("._type")]
+                                flat_media_prefixes.add(pref)
+                                media_prefixes_seen.add(pref)
+                        for pref in flat_media_prefixes:
+                            rebuilt: dict[str, Any] = {}
+                            dot_pref = pref + "."
+                            for k, v in items.items():
+                                if k.startswith(dot_pref):
+                                    rebuilt[k[len(dot_pref) :]] = v
+                            self._extract_media_from_item(uid, pref, step_val, rebuilt, media_batch)
+
                         for k, v in items.items():
                             if k in {"_step", "_runtime", "_timestamp"} or k.startswith("_wandb"):
                                 continue
+                            if flat_media_prefixes and "." in k:
+                                pref, sub = k.rsplit(".", 1)
+                                if pref in flat_media_prefixes and sub in MEDIA_META_SUFFIXES:
+                                    continue
                             if _is_finite_number(v):
                                 scalar_batch.append((uid, k, step_val, rt_val, ts_val, float(v)))
                                 summary[k] = float(v)
@@ -463,10 +551,14 @@ class RunStore:
                         elif p.get("relative_time_ms"):
                             meta["runtime"] = max(float(meta["runtime"]), float(p["relative_time_ms"]) / 1000.0)
 
-                # Scan local files/ fallback (metadata, output.log, media/)
+                # Strip noisy media metadata keys from summary if present
+                for pref in media_prefixes_seen:
+                    for suf in MEDIA_META_SUFFIXES:
+                        summary.pop(f"{pref}.{suf}", None)
+
                 files_dir = wandb_file.parent / "files"
                 if _safe_is_dir(files_dir):
-                    self._enrich_from_files_dir(uid, files_dir, meta, summary, log_batch, media_batch)
+                    self._enrich_from_files_dir(uid, files_dir, meta, config, summary, log_batch, media_batch)
 
                 if scalar_batch:
                     self._conn.executemany(
@@ -485,7 +577,7 @@ class RunStore:
                     )
                 if media_batch:
                     self._conn.executemany(
-                        "INSERT OR IGNORE INTO media(run_uid, key, step, kind, rel_path, caption, width, height) "
+                        "INSERT OR REPLACE INTO media(run_uid, key, step, kind, rel_path, caption, width, height) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         media_batch,
                     )
@@ -545,7 +637,15 @@ class RunStore:
                 updated += 1
 
             self._conn.commit()
-        return {"total_runs": indexed, "updated_runs": updated}
+            self._last_scan_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self._last_scan_ts = time.time()
+
+        return {
+            "total_runs": indexed,
+            "updated_runs": updated,
+            "pruned_runs": pruned,
+            "scan_ms": self._last_scan_ms,
+        }
 
     def _clear_run_data(self, uid: str) -> None:
         self._conn.execute("DELETE FROM scalars WHERE run_uid = ?", (uid,))
@@ -598,6 +698,7 @@ class RunStore:
         uid: str,
         files_dir: Path,
         meta: dict[str, Any],
+        config: dict[str, Any],
         summary: dict[str, Any],
         log_batch: list[tuple[Any, ...]],
         media_batch: list[tuple[Any, ...]],
@@ -611,6 +712,13 @@ class RunStore:
             except (OSError, json.JSONDecodeError):
                 pass
 
+        cfg_yaml = files_dir / "config.yaml"
+        if _safe_is_file(cfg_yaml) and not config:
+            try:
+                config.update(_parse_simple_config_yaml(cfg_yaml.read_text(encoding="utf-8", errors="replace")))
+            except OSError:
+                pass
+
         sum_file = files_dir / "wandb-summary.json"
         if _safe_is_file(sum_file) and not summary:
             try:
@@ -622,7 +730,6 @@ class RunStore:
             except (OSError, json.JSONDecodeError):
                 pass
 
-        # Fallback stdout log if OutputRecord wasn't captured inside .wandb
         out_log = files_dir / "output.log"
         if not log_batch and self._log_seq.get(uid, 0) == 0 and _safe_is_file(out_log):
             try:
@@ -634,6 +741,7 @@ class RunStore:
             except OSError:
                 pass
 
+        known_rels = {entry[4] for entry in media_batch}
         media_dir = files_dir / "media"
         if _safe_is_dir(media_dir):
             try:
@@ -647,7 +755,8 @@ class RunStore:
                         if not kind:
                             continue
                         rel = fpath.relative_to(files_dir).as_posix()
-                        # Parse key & step from wandb naming convention: media/images/<key>_<step>_<hash>.png
+                        if rel in known_rels:
+                            continue
                         stem = fname[:-11] if fname.endswith(".table.json") else fpath.stem
                         m = re.match(r"^(.+?)_(\d+)_[0-9a-fA-F]+$", stem)
                         if m:
@@ -661,6 +770,22 @@ class RunStore:
                 pass
 
     # --- Query APIs ---
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            n_runs = int(self._conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
+            n_pts = int(self._conn.execute("SELECT COUNT(*) FROM scalars").fetchone()[0])
+            n_sys = int(self._conn.execute("SELECT COUNT(*) FROM sys_metrics").fetchone()[0])
+            n_media = int(self._conn.execute("SELECT COUNT(*) FROM media").fetchone()[0])
+        return {
+            "runs": n_runs,
+            "scalar_points": n_pts,
+            "system_points": n_sys,
+            "media_items": n_media,
+            "last_scan_ms": self._last_scan_ms,
+            "last_scan_ts": self._last_scan_ts,
+            "cache_db": self.db_path,
+        }
 
     def list_runs(
         self,
@@ -680,7 +805,9 @@ class RunStore:
                 params.append(run_group)
             if uids:
                 placeholders = ",".join("?" for _ in uids)
-                clauses.append(f"(r.uid IN ({placeholders}) OR r.run_id IN ({placeholders}) OR r.name IN ({placeholders}))")
+                clauses.append(
+                    f"(r.uid IN ({placeholders}) OR r.run_id IN ({placeholders}) OR r.name IN ({placeholders}))"
+                )
                 params.extend(uids)
                 params.extend(uids)
                 params.extend(uids)
@@ -768,11 +895,14 @@ class RunStore:
         x_axis: str = "step",
         max_points: int = 800,
     ) -> dict[str, dict[str, list[list[float]]]]:
-        """Return `{metric: {run_uid: [[x, y], ...]}}` with LTTB server-side downsampling."""
+        """Return `{metric: {run_uid: [[x, y], ...]}}` with LTTB server-side downsampling.
+
+        `x_axis` may be `"step"`, `"runtime"`, `"timestamp"`, or any custom logged metric name.
+        """
         if not metrics:
             return {}
-        x_col = {"step": "step", "runtime": "runtime", "timestamp": "ts"}.get(x_axis, "step")
         out: dict[str, dict[str, list[list[float]]]] = {m: {} for m in metrics}
+        builtin_x = {"step": "step", "runtime": "runtime", "timestamp": "ts"}
 
         with self._lock:
             mph = ",".join("?" for _ in metrics)
@@ -780,19 +910,29 @@ class RunStore:
             run_clause = ""
             if run_uids:
                 rph = ",".join("?" for _ in run_uids)
-                run_clause = f"AND run_uid IN ({rph})"
+                run_clause = f"AND s.run_uid IN ({rph})"
                 params.extend(run_uids)
 
-            rows = self._conn.execute(
-                f"SELECT run_uid, metric, {x_col} AS x, value FROM scalars "
-                f"WHERE metric IN ({mph}) {run_clause} ORDER BY run_uid, metric, step ASC",
-                params,
-            ).fetchall()
+            if x_axis in builtin_x:
+                x_col = builtin_x[x_axis]
+                rows = self._conn.execute(
+                    f"SELECT s.run_uid, s.metric, s.{x_col} AS x, s.value FROM scalars s "
+                    f"WHERE s.metric IN ({mph}) {run_clause} ORDER BY s.run_uid, s.metric, s.step ASC",
+                    params,
+                ).fetchall()
+            else:
+                # Join against a custom logged X-axis metric by (run_uid, step)
+                rows = self._conn.execute(
+                    f"SELECT s.run_uid, s.metric, x.value AS x, s.value "
+                    f"FROM scalars s "
+                    f"JOIN scalars x ON x.run_uid = s.run_uid AND x.step = s.step AND x.metric = ? "
+                    f"WHERE s.metric IN ({mph}) {run_clause} ORDER BY s.run_uid, s.metric, x.value ASC",
+                    [x_axis, *params],
+                ).fetchall()
 
         grouped: dict[tuple[str, str], list[tuple[float, float]]] = {}
         for r in rows:
-            key = (r["metric"], r["run_uid"])
-            grouped.setdefault(key, []).append((float(r["x"]), float(r["value"])))
+            grouped.setdefault((r["metric"], r["run_uid"]), []).append((float(r["x"]), float(r["value"])))
 
         for (m, uid), pts in grouped.items():
             reduced = lttb_downsample(pts, max_points) if max_points > 0 else pts
@@ -858,6 +998,84 @@ class RunStore:
             ).fetchall()
             return [dict(r) for r in reversed(rows)]
 
+    def diff_runs(self, ref_a: str, ref_b: str) -> dict[str, Any]:
+        """Compute config differences and side-by-side scalar stats between two runs."""
+        ra_list = self.list_runs(uids=[ref_a])
+        rb_list = self.list_runs(uids=[ref_b])
+        if not ra_list:
+            raise KeyError(f"Run not found: {ref_a}")
+        if not rb_list:
+            raise KeyError(f"Run not found: {ref_b}")
+        ra, rb = ra_list[0], rb_list[0]
+
+        cfg_keys = sorted(set(ra["config"]) | set(rb["config"]))
+        config_diff = []
+        for k in cfg_keys:
+            va = ra["config"].get(k)
+            vb = rb["config"].get(k)
+            if va != vb:
+                config_diff.append({"key": k, "a": va, "b": vb})
+
+        with self._lock:
+            agg_rows = self._conn.execute(
+                """
+                SELECT run_uid, metric, MIN(value) AS mn, MAX(value) AS mx, COUNT(*) AS cnt
+                FROM scalars
+                WHERE run_uid IN (?, ?)
+                GROUP BY run_uid, metric
+                """,
+                (ra["uid"], rb["uid"]),
+            ).fetchall()
+            last_rows = self._conn.execute(
+                """
+                SELECT s.run_uid, s.metric, s.value
+                FROM scalars s
+                JOIN (
+                    SELECT run_uid, metric, MAX(step) AS max_step
+                    FROM scalars
+                    WHERE run_uid IN (?, ?)
+                    GROUP BY run_uid, metric
+                ) m ON s.run_uid = m.run_uid AND s.metric = m.metric AND s.step = m.max_step
+                """,
+                (ra["uid"], rb["uid"]),
+            ).fetchall()
+
+        agg: dict[tuple[str, str], dict[str, float]] = {}
+        for r in agg_rows:
+            agg[(r["run_uid"], r["metric"])] = {"min": float(r["mn"]), "max": float(r["mx"]), "count": int(r["cnt"])}
+        for r in last_rows:
+            agg.setdefault((r["run_uid"], r["metric"]), {})["last"] = float(r["value"])
+
+        all_metrics = sorted({m for _, m in agg})
+        metrics_diff = []
+        for m in all_metrics:
+            sa = agg.get((ra["uid"], m))
+            sb = agg.get((rb["uid"], m))
+            la = sa.get("last") if sa else None
+            lb = sb.get("last") if sb else None
+            delta = (lb - la) if (la is not None and lb is not None) else None
+            pct = ((delta / abs(la)) * 100.0) if (delta is not None and la not in (None, 0.0)) else None
+            metrics_diff.append(
+                {
+                    "metric": m,
+                    "a_last": la,
+                    "b_last": lb,
+                    "delta": delta,
+                    "pct_change": pct,
+                    "a_min": sa.get("min") if sa else None,
+                    "b_min": sb.get("min") if sb else None,
+                    "a_max": sa.get("max") if sa else None,
+                    "b_max": sb.get("max") if sb else None,
+                }
+            )
+
+        return {
+            "run_a": {"uid": ra["uid"], "run_id": ra["run_id"], "name": ra["name"], "state": ra["state"], "steps": ra["num_steps"]},
+            "run_b": {"uid": rb["uid"], "run_id": rb["run_id"], "name": rb["name"], "state": rb["state"], "steps": rb["num_steps"]},
+            "config_diff": config_diff,
+            "metrics_diff": metrics_diff,
+        }
+
     def resolve_media_path(self, run_uid: str, rel_path: str) -> Path | None:
         """Safely resolve a media file inside a run's `files/` directory (blocks path traversal)."""
         with self._lock:
@@ -882,7 +1100,7 @@ def _make_demo_png(width: int, height: int, seed: int) -> bytes:
     """Create a valid RGB PNG gradient + pattern image using only Python stdlib `zlib`."""
     raw = bytearray()
     for y in range(height):
-        raw.append(0)  # filter type None
+        raw.append(0)
         for x in range(width):
             r = (x * 4 + seed * 37) % 256
             g = (y * 4 + seed * 61) % 256
@@ -903,10 +1121,10 @@ def generate_demo_runs(out_dir: Path, *, num_steps: int = 200) -> list[Path]:
     wandb_dir = out_dir / "wandb"
     wandb_dir.mkdir(parents=True, exist_ok=True)
     specs = [
-        ("a1b2c3d4", "baseline-lr3e4", "baseline", 3e-4, 32, 1.00, 0.08, 11, 0),
-        ("e5f6a7b8", "baseline-lr1e4", "baseline", 1e-4, 32, 1.12, 0.06, 22, 0),
-        ("c9d0e1f2", "cosine-warmup-s1", "cosine-warmup", 5e-4, 64, 0.82, 0.05, 33, 0),
-        ("f3a4b5c6", "cosine-warmup-s2", "cosine-warmup", 5e-4, 64, 0.78, 0.04, 44, 0),
+        ("a1b2c3d4", "baseline-lr3e4", "baseline", 3e-4, 32, 1.00, 0.11, 11, 0),
+        ("e5f6a7b8", "baseline-lr1e4", "baseline", 1e-4, 32, 1.12, 0.09, 22, 0),
+        ("c9d0e1f2", "cosine-warmup-s1", "cosine-warmup", 5e-4, 64, 0.80, 0.07, 33, 0),
+        ("f3a4b5c6", "cosine-warmup-s2", "cosine-warmup", 5e-4, 64, 0.76, 0.06, 44, 0),
     ]
     created: list[Path] = []
     base_ts = time.time() - 3600.0
@@ -945,6 +1163,7 @@ def generate_demo_runs(out_dir: Path, *, num_steps: int = 200) -> list[Path]:
         writer.write_output(f"[init] starting {name} (lr={lr}, bs={bs})\n", timestamp=t0)
 
         best_eval = 0.0
+        train_loss = 2.0
         for step in range(num_steps):
             frac = step / max(1, num_steps - 1)
             cur_lr = (
@@ -952,10 +1171,11 @@ def generate_demo_runs(out_dir: Path, *, num_steps: int = 200) -> list[Path]:
                 if "cosine" in group
                 else lr
             )
-            train_loss = loss_scale * (2.2 * math.exp(-3.4 * frac) + 0.18) + rng.gauss(0, noise_amp)
+            cur_noise = noise_amp * (1.0 - 0.65 * frac)
+            train_loss = loss_scale * (2.2 * math.exp(-3.4 * frac) + 0.18) + rng.gauss(0, cur_noise)
             train_loss = max(0.05, train_loss)
-            train_acc = min(0.99, 0.25 + 0.70 * (1.0 - math.exp(-3.2 * frac)) / loss_scale + rng.gauss(0, 0.015))
-            grad_norm = max(0.05, 1.8 * math.exp(-2.0 * frac) + abs(rng.gauss(0, 0.12)))
+            train_acc = min(0.99, 0.25 + 0.70 * (1.0 - math.exp(-3.2 * frac)) / loss_scale + rng.gauss(0, 0.012))
+            grad_norm = max(0.05, 1.8 * math.exp(-2.0 * frac) + abs(rng.gauss(0, 0.10)))
             rt = step * 1.45
             row: dict[str, Any] = {
                 "_step": step,
@@ -965,6 +1185,7 @@ def generate_demo_runs(out_dir: Path, *, num_steps: int = 200) -> list[Path]:
                 "train/acc": round(train_acc, 5),
                 "train/grad_norm": round(grad_norm, 5),
                 "optim/lr": round(cur_lr, 8),
+                "optim/tokens_M": round((step + 1) * bs * 512 / 1e6, 4),
             }
             if step % 10 == 0 or step == num_steps - 1:
                 eval_loss = train_loss * (1.08 if "cosine" in group else 1.18) + rng.gauss(0, 0.02)
@@ -975,13 +1196,13 @@ def generate_demo_runs(out_dir: Path, *, num_steps: int = 200) -> list[Path]:
 
             if step in {0, num_steps // 2, num_steps - 1}:
                 img_name = f"samples_{step}_{seed:02x}a1.png"
-                (img_dir / img_name).write_bytes(_make_demo_png(64, 48, seed + step))
+                (img_dir / img_name).write_bytes(_make_demo_png(80, 60, seed + step))
                 row["media/samples"] = {
                     "_type": "image-file",
                     "path": f"media/images/{img_name}",
                     "caption": f"{name} @ step {step}",
-                    "width": 64,
-                    "height": 48,
+                    "width": 80,
+                    "height": 60,
                 }
 
             writer.write_history(row, step=step)
@@ -1003,7 +1224,6 @@ def generate_demo_runs(out_dir: Path, *, num_steps: int = 200) -> list[Path]:
                     timestamp=t0 + rt,
                 )
 
-        # Write evaluation table JSON
         tbl_name = f"eval_preds_{num_steps - 1}_{seed:02x}b2.table.json"
         (tbl_dir / tbl_name).write_text(
             json.dumps(

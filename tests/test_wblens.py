@@ -271,6 +271,9 @@ class TestExportersAndSecurity(unittest.TestCase):
                 self.assertEqual(cli_main(["demo", "-o", str(demo_dir), "--steps", "15"]), 0)
                 self.assertEqual(cli_main(["ls", str(demo_dir), "--json"]), 0)
                 self.assertEqual(cli_main(["inspect", str(demo_dir / "wandb"), "--json"]), 0)
+                self.assertEqual(
+                    cli_main(["diff", "baseline-lr3e4", "cosine-warmup-s1", "--path", str(demo_dir), "--json"]), 0
+                )
                 rep = Path(td) / "rep.html"
                 self.assertEqual(cli_main(["export", str(demo_dir), "-o", str(rep)]), 0)
                 self.assertEqual(
@@ -278,6 +281,70 @@ class TestExportersAndSecurity(unittest.TestCase):
                 )
             self.assertTrue(rep.is_file())
             self.assertGreater(rep.stat().st_size, 5000)
+
+    def test_v020_media_reassembly_persistent_cache_prune_and_custom_xaxis(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "runs"
+            r1 = root / "wandb" / "offline-run-1"
+            (r1 / "files" / "media" / "images").mkdir(parents=True)
+            (r1 / "files" / "media" / "images" / "sample_0_aa.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (r1 / "files" / "config.yaml").write_text("lr:\n  desc: null\n  value: 0.0005\n", encoding="utf-8")
+
+            w1 = WandbWriter(r1 / "run-m1.wandb")
+            w1.write_run(run_id="m1", project="p", display_name="run-one")
+            # Simulate wandb 0.32+ flattened media keys + scalar metric
+            w1.write_history(
+                {
+                    "_step": 0,
+                    "train/loss": 1.2,
+                    "optim/tokens_M": 1.5,
+                    "media/preview._type": "image-file",
+                    "media/preview.path": "media/images/sample_0_aa.png",
+                    "media/preview.caption": "red-box",
+                    "media/preview.width": 64,
+                    "media/preview.height": 48,
+                    "media/preview.size": 128,
+                },
+                step=0,
+            )
+            w1.write_history({"_step": 1, "train/loss": 0.6, "optim/tokens_M": 3.0}, step=1)
+            w1.write_exit(exit_code=0, runtime=5)
+            w1.flush()
+
+            cache_db = str(Path(td) / "cache.sqlite")
+            store1 = RunStore(root, db_path=cache_db)
+            s1 = store1.scan()
+            self.assertEqual(s1["total_runs"], 1)
+            # Flattened media metadata must NOT pollute scalar metrics
+            metrics = store1.list_metrics()
+            self.assertEqual(metrics, ["optim/tokens_M", "train/loss"])
+            # Media must preserve key, caption, width, height
+            media = store1.query_media()
+            self.assertEqual(len(media), 1)
+            self.assertEqual(media[0]["key"], "media/preview")
+            self.assertEqual(media[0]["caption"], "red-box")
+            self.assertEqual(media[0]["width"], 64)
+            # Legacy config.yaml fallback loaded
+            runs = store1.list_runs()
+            self.assertAlmostEqual(runs[0]["config"]["lr"], 0.0005)
+            # Custom X-axis query
+            custom = store1.query_series(["train/loss"], x_axis="optim/tokens_M")
+            pts = custom["train/loss"][runs[0]["uid"]]
+            self.assertEqual(pts, [[1.5, 1.2], [3.0, 0.6]])
+            store1.close()
+
+            # Warm reload from persistent cache: 0 updated runs
+            store2 = RunStore(root, db_path=cache_db)
+            s2 = store2.scan()
+            self.assertEqual(s2["total_runs"], 1)
+            self.assertEqual(s2["updated_runs"], 0)
+
+            # Delete run on disk -> scan() must prune it
+            (r1 / "run-m1.wandb").unlink()
+            s3 = store2.scan()
+            self.assertEqual(s3["total_runs"], 0)
+            self.assertEqual(s3["pruned_runs"], 1)
+            store2.close()
 
 
 if __name__ == "__main__":

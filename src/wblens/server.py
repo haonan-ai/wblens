@@ -85,11 +85,15 @@ def create_server(
                 return
 
             if path == "/api/health":
-                self._send_json({"ok": True, "version": __version__, "root": str(store.root)})
+                self._send_json({"ok": True, "version": __version__, "root": str(store.root), **store.stats()})
+                return
+
+            if path == "/api/stats":
+                self._send_json(store.stats())
                 return
 
             if path == "/api/runs":
-                self._send_json({"runs": store.list_runs()})
+                self._send_json({"runs": store.list_runs(), "stats": store.stats()})
                 return
 
             if path == "/api/metrics":
@@ -110,7 +114,7 @@ def create_server(
                 runs_q = qs.get("runs", [""])[0]
                 run_uids = [u for u in runs_q.split(",") if u] if runs_q else None
                 series = store.query_series(metrics, run_uids=run_uids, x_axis=x_axis, max_points=max_pts)
-                self._send_json({"series": series})
+                self._send_json({"series": series, "x_axis": x_axis})
                 return
 
             if path == "/api/system_series":
@@ -119,6 +123,18 @@ def create_server(
                 metrics = store.list_system_metrics()
                 series = store.query_system_series(metrics, max_points=max_pts)
                 self._send_json({"series": series})
+                return
+
+            if path == "/api/diff":
+                a = qs.get("a", [""])[0]
+                b = qs.get("b", [""])[0]
+                if not a or not b:
+                    self._send_json({"error": "Parameters 'a' and 'b' are required"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    self._send_json(store.diff_runs(a, b))
+                except KeyError as exc:
+                    self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                 return
 
             if path == "/api/media":

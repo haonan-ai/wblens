@@ -1,4 +1,15 @@
-"""Zero-CDN, strict-CSP interactive Web Dashboard & standalone HTML renderer for wblens."""
+"""Zero-CDN, strict-CSP interactive Web Dashboard & standalone HTML renderer for wblens.
+
+Features:
+  - Dual-layer EMA smoothing (faint raw curve behind crisp smoothed curve)
+  - Drag-to-zoom on X axis, double-click to reset, optional Sync Zoom across all charts
+  - Live vertical crosshair guide line + glowing point markers + floating tooltip
+  - One-click high-DPI PNG chart export (with title & legend) and fullscreen modal zoom
+  - Custom X-axis selector (step / runtime / timestamp / any scalar metric)
+  - Group Mean +/- Std shaded bands, Log Y toggle, grid columns toggle, keyboard shortcuts
+  - Config Diff highlighter + Summary Table with automatic best-value highlighting
+  - Media Gallery grouped by key with step selector & caption support
+"""
 
 from __future__ import annotations
 
@@ -37,7 +48,7 @@ def render_dashboard_html(
     title: str = "wblens — Offline W&B Dashboard",
     embedded_data: dict[str, Any] | None = None,
     poll_interval_s: int = 3,
-    version: str = "0.1.0",
+    version: str = "0.2.0",
 ) -> str:
     """Render either the live local server dashboard or a self-contained static HTML report."""
     is_static = embedded_data is not None
@@ -61,116 +72,142 @@ def render_dashboard_html(
 <title>{escaped_title}</title>
 <style>
 :root {{
-  --bg: #0f1117;
-  --panel: #161a23;
-  --panel2: #1d2330;
-  --border: #2a3242;
-  --text: #e6ebf5;
-  --muted: #8b96ab;
+  --bg: #0c0f16;
+  --panel: #141923;
+  --panel2: #1b2230;
+  --border: #283244;
+  --text: #e6ecf7;
+  --muted: #8b97ad;
   --accent: #f59e0b;
   --accent2: #38bdf8;
   --ok: #22c55e;
   --err: #ef4444;
   --warn: #eab308;
+  --best-bg: rgba(34, 197, 94, 0.14);
   --font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }}
 body.light {{
-  --bg: #f5f7fb;
+  --bg: #f4f6fb;
   --panel: #ffffff;
   --panel2: #eef2f7;
-  --border: #d5dce6;
-  --text: #111827;
-  --muted: #5a6578;
+  --border: #d5dde8;
+  --text: #0f172a;
+  --muted: #5a667a;
   --accent: #d97706;
   --accent2: #0284c7;
+  --best-bg: rgba(22, 163, 74, 0.12);
 }}
 * {{ box-sizing: border-box; }}
 html, body {{ margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font-family: var(--font); font-size: 13px; }}
-.app {{ display: grid; grid-template-columns: 280px 1fr; grid-template-rows: 48px 1fr; height: 100vh; }}
+.app {{ display: grid; grid-template-columns: 290px 1fr; grid-template-rows: 50px 1fr; height: 100vh; }}
 header {{
   grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
   padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 12px;
 }}
-.brand {{ display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }}
-.badge {{ font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--panel2); color: var(--accent); border: 1px solid var(--border); font-weight: 600; }}
+.brand {{ display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }}
+.logo-dot {{ width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }}
+.badge {{ font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--panel2); color: var(--accent); border: 1px solid var(--border); font-weight: 600; }}
 .tabs {{ display: flex; gap: 4px; }}
 .tab-btn {{
   background: transparent; border: 1px solid transparent; color: var(--muted); padding: 6px 12px;
-  border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 12px;
+  border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 12px; transition: all 0.12s;
 }}
+.tab-btn:hover {{ color: var(--text); }}
 .tab-btn.active {{ background: var(--panel2); color: var(--text); border-color: var(--border); }}
-.hdr-actions {{ display: flex; align-items: center; gap: 8px; }}
+.hdr-actions {{ display: flex; align-items: center; gap: 7px; }}
 button, select, input {{
   background: var(--panel2); color: var(--text); border: 1px solid var(--border);
   border-radius: 6px; padding: 5px 8px; font-size: 12px; font-family: var(--font);
 }}
 button {{ cursor: pointer; }}
 button:hover {{ border-color: var(--accent2); }}
+.icon-btn {{ padding: 2px 6px; font-size: 11px; color: var(--muted); border-color: transparent; background: transparent; }}
+.icon-btn:hover {{ color: var(--text); background: var(--panel2); border-color: var(--border); }}
 aside {{
   background: var(--panel); border-right: 1px solid var(--border);
   display: flex; flex-direction: column; overflow: hidden;
 }}
-.side-ctrl {{ padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }}
+.side-ctrl {{ padding: 10px; border-bottom: 1px solid var(--border); display: flex; flex-direction: column; gap: 7px; }}
 .side-row {{ display: flex; gap: 6px; align-items: center; }}
 .side-row input, .side-row select {{ flex: 1; min-width: 0; }}
 .run-list {{ flex: 1; overflow-y: auto; padding: 6px; }}
 .run-item {{
-  display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px; border-radius: 6px;
-  cursor: pointer; border: 1px solid transparent; margin-bottom: 4px;
+  display: flex; align-items: flex-start; gap: 8px; padding: 7px 8px; border-radius: 7px;
+  cursor: pointer; border: 1px solid transparent; margin-bottom: 4px; transition: background 0.1s;
 }}
 .run-item:hover {{ background: var(--panel2); }}
-.run-item.hidden {{ opacity: 0.48; }}
+.run-item.hidden {{ opacity: 0.42; }}
 .dot {{ width: 10px; height: 10px; border-radius: 50%; margin-top: 3px; flex-shrink: 0; }}
 .run-meta {{ min-width: 0; flex: 1; }}
 .run-name {{ font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 .run-sub {{ font-size: 11px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }}
+.tag-chip {{ font-size: 10px; padding: 0 5px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border); color: var(--muted); }}
 .st-finished {{ color: var(--ok); }}
-.st-running {{ color: var(--accent2); }}
+.st-running {{ color: var(--accent2); font-weight: 600; }}
 .st-crashed {{ color: var(--err); }}
 .st-offline {{ color: var(--warn); }}
 main {{ display: flex; flex-direction: column; overflow: hidden; }}
 .toolbar {{
-  display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 14px;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding: 8px 14px;
   background: var(--panel); border-bottom: 1px solid var(--border);
 }}
 .toolbar label {{ display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; }}
 .content {{ flex: 1; overflow-y: auto; padding: 14px; }}
 .section-hdr {{
-  font-size: 13px; font-weight: 700; margin: 10px 0 8px; color: var(--accent);
-  display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--border); padding-bottom: 4px;
+  font-size: 13px; font-weight: 700; margin: 12px 0 8px; color: var(--accent);
+  display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 4px;
 }}
-.chart-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 12px; }}
+.chart-grid {{ display: grid; grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr)); gap: 12px; }}
 .card {{
-  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 9px;
   padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
 }}
-.card-hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; }}
+.card-hdr {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; }}
 .card-title {{ font-weight: 600; font-family: var(--mono); font-size: 12px; word-break: break-all; }}
+.card-actions {{ display: flex; align-items: center; gap: 4px; flex-shrink: 0; }}
 .card-stat {{ font-size: 11px; color: var(--muted); font-family: var(--mono); }}
-.canvas-wrap {{ position: relative; width: 100%; height: 220px; }}
+.canvas-wrap {{ position: relative; width: 100%; height: 235px; user-select: none; }}
 canvas {{ width: 100%; height: 100%; display: block; cursor: crosshair; }}
-.tooltip {{
-  position: fixed; pointer-events: none; z-index: 999; background: rgba(15, 17, 23, 0.94);
-  color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 7px 9px;
-  font-family: var(--mono); font-size: 11px; display: none; max-width: 340px; box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+.zoom-pill {{
+  position: absolute; right: 8px; top: 6px; font-size: 10px; padding: 2px 6px; border-radius: 4px;
+  background: rgba(56, 189, 248, 0.16); color: var(--accent2); border: 1px solid var(--accent2);
+  cursor: pointer; display: none;
 }}
+.tooltip {{
+  position: fixed; pointer-events: none; z-index: 1200; background: rgba(12, 15, 22, 0.95);
+  color: #f8fafc; border: 1px solid #334155; border-radius: 7px; padding: 8px 10px;
+  font-family: var(--mono); font-size: 11px; display: none; max-width: 360px; box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+}}
+.modal-bg {{
+  position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 1100;
+  display: none; align-items: center; justify-content: center; padding: 24px;
+}}
+.modal-bg.open {{ display: flex; }}
+.modal-card {{
+  width: min(1100px, 95vw); height: min(680px, 88vh); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+  display: flex; flex-direction: column; gap: 10px;
+}}
+.modal-card .canvas-wrap {{ flex: 1; height: auto; }}
 table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
 th, td {{ border: 1px solid var(--border); padding: 6px 8px; text-align: left; font-family: var(--mono); vertical-align: top; }}
 th {{ background: var(--panel2); position: sticky; top: 0; z-index: 1; }}
-tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
-.media-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }}
-.media-card img, .media-card video {{ width: 100%; max-height: 220px; object-fit: contain; background: #000; border-radius: 4px; }}
+tr.diff-row td {{ background: rgba(245, 158, 11, 0.11); }}
+td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; }}
+.media-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }}
+.media-card img, .media-card video {{ width: 100%; max-height: 220px; object-fit: contain; background: #000; border-radius: 5px; image-rendering: pixelated; }}
 .log-box {{
-  background: #0a0c10; color: #d1d5db; font-family: var(--mono); font-size: 12px;
-  padding: 12px; border-radius: 6px; border: 1px solid var(--border);
-  white-space: pre-wrap; max-height: 70vh; overflow-y: auto; line-height: 1.45;
+  background: #080a0f; color: #d1d5db; font-family: var(--mono); font-size: 12px;
+  padding: 12px; border-radius: 7px; border: 1px solid var(--border);
+  white-space: pre-wrap; max-height: 72vh; overflow-y: auto; line-height: 1.48;
 }}
 .empty {{ color: var(--muted); text-align: center; padding: 48px 16px; font-size: 14px; }}
-@media (max-width: 860px) {{
+.hint {{ font-size: 11px; color: var(--muted); margin-left: auto; }}
+@media (max-width: 900px) {{
   .app {{ grid-template-columns: 1fr; grid-template-rows: auto auto 1fr; }}
   aside {{ max-height: 220px; border-right: none; border-bottom: 1px solid var(--border); }}
-  .chart-grid {{ grid-template-columns: 1fr; }}
+  .chart-grid {{ grid-template-columns: 1fr !important; }}
 }}
 </style>
 </head>
@@ -178,6 +215,7 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
 <div class="app">
   <header>
     <div class="brand">
+      <span class="logo-dot"></span>
       <span>wblens</span>
       <span class="badge" id="modeBadge">OFFLINE</span>
       <span style="font-size:12px;color:var(--muted);font-weight:400" id="headerStats">Loading...</span>
@@ -209,22 +247,44 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
 
   <main>
     <div class="toolbar" id="chartToolbar">
-      <input id="metricSearch" type="search" placeholder="Filter metrics (regex)..." style="width:210px" />
-      <label>X-axis
+      <input id="metricSearch" type="search" placeholder="Filter metrics regex (press /)" style="width:200px" />
+      <label>X
         <select id="xAxisSel">
           <option value="step">step</option>
           <option value="runtime">runtime (s)</option>
           <option value="timestamp">timestamp</option>
         </select>
       </label>
-      <label>Smooth <input id="smoothRange" type="range" min="0" max="0.98" step="0.02" value="0" style="width:90px" /><span id="smoothVal">0.00</span></label>
+      <label>Smooth <input id="smoothRange" type="range" min="0" max="0.98" step="0.02" value="0.60" style="width:86px" /><span id="smoothVal">0.60</span></label>
       <label><input id="logScaleChk" type="checkbox" /> Log Y</label>
       <label><input id="groupMeanChk" type="checkbox" /> Group Mean&plusmn;Std</label>
+      <label><input id="syncZoomChk" type="checkbox" checked /> Sync Zoom</label>
+      <label>Cols
+        <select id="colsSel">
+          <option value="1">1</option>
+          <option value="2" selected>2</option>
+          <option value="3">3</option>
+        </select>
+      </label>
+      <span class="hint">Drag to zoom · Dbl-click reset</span>
     </div>
     <div class="content" id="content"></div>
   </main>
 </div>
+
 <div class="tooltip" id="tooltip"></div>
+<div class="modal-bg" id="chartModal">
+  <div class="modal-card">
+    <div class="card-hdr">
+      <span class="card-title" id="modalTitle" style="font-size:14px"></span>
+      <div class="card-actions">
+        <button id="modalPngBtn">↓ PNG</button>
+        <button id="modalCloseBtn">Close (Esc)</button>
+      </div>
+    </div>
+    <div class="canvas-wrap"><canvas id="modalCanvas"></canvas><span class="zoom-pill" id="modalZoomPill">Reset Zoom</span></div>
+  </div>
+</div>
 
 <script id="wblens-bootstrap" type="application/json">{bootstrap_json}</script>
 <script>
@@ -240,6 +300,7 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
   const state = {{
     tab: "charts",
     runs: [],
+    stats: null,
     hidden: new Set(),
     colorMap: new Map(),
     metrics: [],
@@ -247,20 +308,28 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     series: {{}},
     sysSeries: {{}},
     media: [],
+    mediaKeyFilter: "",
     logsCache: {{}},
     selectedLogRun: "",
     diffOnly: true,
     xAxis: "step",
-    smooth: 0,
+    smooth: 0.60,
     logY: false,
     groupMean: false,
+    syncZoom: true,
+    globalZoom: null,   // [xmin, xmax] or null
+    chartZooms: new Map(),
+    cols: 2,
     runFilter: "",
     projectFilter: "",
     metricFilter: "",
+    modalMetric: null,
   }};
 
   const $ = (id) => document.getElementById(id);
   const tooltip = $("tooltip");
+  const LOWER_IS_BETTER = /(loss|err|error|ppl|perplexity|mse|mae|rmse|nll|kl|regret|cost|latency)/i;
+  const HIGHER_IS_BETTER = /(acc|accuracy|f1|auc|reward|score|bleu|rouge|iou|map|precision|recall|success|pass)/i;
 
   function colorFor(uid, idx) {{
     if (!state.colorMap.has(uid)) {{
@@ -292,18 +361,12 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
   function emaSmooth(pts, alpha) {{
     if (!alpha || alpha <= 0 || pts.length < 2) return pts;
     const out = [];
-    let last = pts[0][1];
-    let debias = 1;
+    let last = 0;
     for (let i = 0; i < pts.length; i++) {{
       const [x, y] = pts[i];
-      if (i === 0) {{
-        last = y;
-        out.push([x, y]);
-      }} else {{
-        last = alpha * last + (1 - alpha) * y;
-        debias = 1 - Math.pow(alpha, i + 1);
-        out.push([x, last / debias]);
-      }}
+      last = alpha * last + (1 - alpha) * y;
+      const debias = 1 - Math.pow(alpha, i + 1);
+      out.push([x, last / debias]);
     }}
     return out;
   }}
@@ -328,6 +391,24 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     return resp.json();
   }}
 
+  function updateXAxisSelect() {{
+    const sel = $("xAxisSel");
+    const cur = state.xAxis;
+    const builtins = [
+      ["step", "step"],
+      ["runtime", "runtime (s)"],
+      ["timestamp", "timestamp"],
+    ];
+    let opts = builtins.map(([v, lbl]) => `<option value="${{v}}">${{lbl}}</option>`).join("");
+    if (!BOOT.static && state.metrics.length) {{
+      opts += `<optgroup label="Custom metric">` +
+        state.metrics.slice(0, 60).map((m) => `<option value="${{esc(m)}}">${{esc(m)}}</option>`).join("") +
+        `</optgroup>`;
+    }}
+    sel.innerHTML = opts;
+    sel.value = [...sel.options].some((o) => o.value === cur) ? cur : "step";
+  }}
+
   async function loadAll(forceRescan = false) {{
     if (BOOT.static) {{
       const d = BOOT.data;
@@ -349,6 +430,7 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
         apiGet("/api/system_metrics"),
       ]);
       state.runs = runsRes.runs || [];
+      state.stats = runsRes.stats || null;
       state.metrics = mRes.metrics || [];
       state.sysMetrics = smRes.metrics || [];
       $("modeBadge").textContent = `LIVE · v${{BOOT.version}}`;
@@ -357,6 +439,7 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     state.runs.forEach((r, i) => colorFor(r.uid, i));
     if (!state.selectedLogRun && state.runs.length) state.selectedLogRun = state.runs[0].uid;
     updateProjectSelect();
+    updateXAxisSelect();
     renderSidebar();
     renderMain();
   }}
@@ -364,7 +447,7 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
   async function loadCurrentTabData() {{
     if (BOOT.static) return;
     if (state.tab === "charts" && state.metrics.length) {{
-      const q = new URLSearchParams({{ x_axis: state.xAxis, max_points: "700" }});
+      const q = new URLSearchParams({{ x_axis: state.xAxis, max_points: "750" }});
       const res = await apiGet(`/api/series?${{q}}`);
       state.series = res.series || {{}};
     }} else if (state.tab === "system" && state.sysMetrics.length) {{
@@ -390,7 +473,8 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
 
   function renderSidebar() {{
     const list = filteredRuns();
-    $("headerStats").textContent = `${{state.runs.length}} runs · ${{state.metrics.length}} metrics`;
+    const ptsStr = state.stats ? ` · ${{state.stats.scalar_points.toLocaleString()}} pts` : "";
+    $("headerStats").textContent = `${{state.runs.length}} runs · ${{state.metrics.length}} metrics${{ptsStr}}`;
     const box = $("runList");
     if (!list.length) {{
       box.innerHTML = `<div class="empty">No matching runs</div>`;
@@ -399,6 +483,7 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     box.innerHTML = list.map((r, i) => {{
       const c = colorFor(r.uid, i);
       const isHidden = state.hidden.has(r.uid);
+      const tagsHtml = (r.tags || []).slice(0, 3).map((t) => `<span class="tag-chip">${{esc(t)}}</span>`).join("");
       return `<div class="run-item ${{isHidden ? "hidden" : ""}}" data-uid="${{esc(r.uid)}}">
         <span class="dot" style="background:${{c}}"></span>
         <div class="run-meta">
@@ -409,6 +494,7 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
             <span>${{fmtRuntime(r.runtime)}}</span>
             ${{r.group ? `<span>grp:${{esc(r.group)}}</span>` : ""}}
           </div>
+          ${{tagsHtml ? `<div class="run-sub">${{tagsHtml}}</div>` : ""}}
         </div>
       </div>`;
     }}).join("");
@@ -423,6 +509,23 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     }});
   }}
 
+  function getZoomFor(metric) {{
+    return state.syncZoom ? state.globalZoom : (state.chartZooms.get(metric) || null);
+  }}
+
+  function setZoomFor(metric, range) {{
+    if (state.syncZoom) {{
+      state.globalZoom = range;
+      renderMain();
+      if (state.modalMetric) renderModalChart();
+    }} else {{
+      if (range) state.chartZooms.set(metric, range);
+      else state.chartZooms.delete(metric);
+      renderMain();
+      if (state.modalMetric === metric) renderModalChart();
+    }}
+  }}
+
   function drawChart(canvas, lines, opts) {{
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
@@ -432,20 +535,52 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     canvas.height = H * dpr;
     const ctx = canvas.getContext("2d");
     ctx.scale(dpr, dpr);
+    _renderPlotToCtx(ctx, W, H, lines, opts, false);
+    canvas._chartMeta = canvas._lastPlotMeta;
+  }}
 
-    const pad = {{ l: 54, r: 14, t: 12, b: 26 }};
+  function _renderPlotToCtx(ctx, W, H, lines, opts, exportMode) {{
+    const pad = exportMode
+      ? {{ l: 64, r: 22, t: 48, b: 44 }}
+      : {{ l: 54, r: 14, t: 12, b: 26 }};
     const pw = W - pad.l - pad.r;
     const ph = H - pad.t - pad.b;
 
     const isLight = document.body.classList.contains("light");
-    const gridColor = isLight ? "#e5e7eb" : "#252d3d";
-    const axisColor = isLight ? "#6b7280" : "#8b96ab";
+    const bgColor = isLight ? "#ffffff" : "#141923";
+    const gridColor = isLight ? "#e5e7eb" : "#242d3e";
+    const axisColor = isLight ? "#64748b" : "#8b97ad";
+    const textColor = isLight ? "#0f172a" : "#e6ecf7";
+    const zoom = opts.zoom || null;
+
+    if (exportMode) {{
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = textColor;
+      ctx.font = "bold 14px monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(opts.title, pad.l, 22);
+      // Legend row
+      let lx = pad.l;
+      ctx.font = "11px sans-serif";
+      for (const ln of lines.slice(0, 8)) {{
+        ctx.fillStyle = ln.color;
+        ctx.fillRect(lx, 30, 10, 3);
+        ctx.fillStyle = axisColor;
+        ctx.fillText(ln.label.slice(0, 22), lx + 14, 35);
+        lx += Math.min(170, ctx.measureText(ln.label.slice(0, 22)).width + 26);
+        if (lx > W - 80) break;
+      }}
+    }} else {{
+      ctx.clearRect(0, 0, W, H);
+    }}
 
     let xmin = Infinity, xmax = -Infinity, ymin = Infinity, ymax = -Infinity;
-    const transformed = lines.map((ln) => {{
-      const pts = [];
-      for (const p of ln.points) {{
+    const transformPts = (rawPts) => {{
+      const out = [];
+      for (const p of rawPts) {{
         const x = p[0];
+        if (zoom && (x < zoom[0] || x > zoom[1])) continue;
         let y = p[1];
         if (opts.logY) {{
           if (y <= 0) continue;
@@ -461,18 +596,25 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
           if (y - std < ymin) ymin = y - std;
           if (y + std > ymax) ymax = y + std;
         }}
-        pts.push([x, y, std, p[1]]);
+        out.push([x, y, std, p[1]]);
       }}
-      return {{ ...ln, pts }};
-    }}).filter((l) => l.pts.length > 0);
+      return out;
+    }};
 
-    ctx.clearRect(0, 0, W, H);
+    const transformed = lines.map((ln) => ({{
+      ...ln,
+      pts: transformPts(ln.points),
+      rawPts: ln.rawPoints ? transformPts(ln.rawPoints) : null,
+    }})).filter((l) => l.pts.length > 0);
+
     if (!transformed.length) {{
       ctx.fillStyle = axisColor;
       ctx.font = "12px sans-serif";
-      ctx.fillText("No plottable points", pad.l + 10, pad.t + ph / 2);
+      ctx.fillText("No plottable points in range", pad.l + 10, pad.t + ph / 2);
+      if (ctx.canvas) ctx.canvas._lastPlotMeta = null;
       return;
     }}
+    if (zoom) {{ xmin = zoom[0]; xmax = zoom[1]; }}
     if (xmin === xmax) {{ xmin -= 1; xmax += 1; }}
     if (ymin === ymax) {{ ymin -= 0.5; ymax += 0.5; }}
     const ypad = (ymax - ymin) * 0.06;
@@ -502,7 +644,13 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
       ctx.fillText(fmtNum(xv), gx, pad.t + ph + 16);
     }}
 
-    // Draw bands first (group mean +/- std)
+    // Clip plot area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(pad.l, pad.t, pw, ph);
+    ctx.clip();
+
+    // 1. Group shaded bands
     for (const ln of transformed) {{
       if (ln.band && !opts.logY && ln.pts.length > 1) {{
         ctx.fillStyle = ln.color + "28";
@@ -520,10 +668,24 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
       }}
     }}
 
-    // Draw raw faint + smoothed main lines
+    // 2. Dual-layer faint raw curves behind smoothed curves (authentic W&B look)
+    for (const ln of transformed) {{
+      if (ln.rawPts && ln.rawPts.length > 1) {{
+        ctx.strokeStyle = ln.color + "38";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ln.rawPts.forEach((p, idx) => {{
+          const px = sx(p[0]), py = sy(p[1]);
+          if (idx === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }});
+        ctx.stroke();
+      }}
+    }}
+
+    // 3. Main crisp curves
     for (const ln of transformed) {{
       ctx.strokeStyle = ln.color;
-      ctx.lineWidth = 1.75;
+      ctx.lineWidth = exportMode ? 2.2 : 1.85;
       ctx.beginPath();
       ln.pts.forEach((p, idx) => {{
         const px = sx(p[0]), py = sy(p[1]);
@@ -532,20 +694,99 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
       ctx.stroke();
     }}
 
-    canvas._chartMeta = {{ transformed, xmin, xmax, pad, pw, ph, sx, sy, title: opts.title }};
+    // 4. Optional active drag selection highlight
+    if (opts.dragRange) {{
+      const [dx0, dx1] = opts.dragRange;
+      ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+      ctx.fillRect(Math.min(dx0, dx1), pad.t, Math.abs(dx1 - dx0), ph);
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(Math.min(dx0, dx1), pad.t, Math.abs(dx1 - dx0), ph);
+    }}
+
+    // 5. Optional hover vertical crosshair + glowing point dots
+    if (opts.hoverX !== undefined && opts.hoverX !== null) {{
+      const hx = sx(opts.hoverX);
+      ctx.strokeStyle = isLight ? "rgba(15,23,42,0.35)" : "rgba(226,232,240,0.38)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.moveTo(hx, pad.t); ctx.lineTo(hx, pad.t + ph); ctx.stroke();
+      ctx.setLineDash([]);
+      for (const ln of transformed) {{
+        let best = null, bestDist = Infinity;
+        for (const p of ln.pts) {{
+          const d = Math.abs(p[0] - opts.hoverX);
+          if (d < bestDist) {{ bestDist = d; best = p; }}
+        }}
+        if (best) {{
+          ctx.fillStyle = ln.color;
+          ctx.beginPath();
+          ctx.arc(sx(best[0]), sy(best[1]), 3.8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = bgColor;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }}
+      }}
+    }}
+    ctx.restore();
+
+    if (ctx.canvas) {{
+      ctx.canvas._lastPlotMeta = {{ transformed, xmin, xmax, pad, pw, ph, sx, sy, title: opts.title, lines, opts }};
+    }}
   }}
 
-  function attachHover(canvas) {{
+  function exportChartPng(metric, lines, logY) {{
+    const c = document.createElement("canvas");
+    const W = 960, H = 540, scale = 2;
+    c.width = W * scale;
+    c.height = H * scale;
+    const ctx = c.getContext("2d");
+    ctx.scale(scale, scale);
+    _renderPlotToCtx(ctx, W, H, lines, {{ logY, title: `${{metric}} (x=${{state.xAxis}})`, zoom: getZoomFor(metric) }}, true);
+    const a = document.createElement("a");
+    a.download = metric.replace(/[^a-zA-Z0-9._-]+/g, "_") + ".png";
+    a.href = c.toDataURL("image/png");
+    a.click();
+  }}
+
+  function attachChartInteractions(canvas, metric, lines, logY, zoomPill) {{
+    let dragging = false;
+    let dragStartPx = 0;
+
+    const redraw = (extra = {{}}) => {{
+      drawChart(canvas, lines, {{ logY, title: metric, zoom: getZoomFor(metric), ...extra }});
+    }};
+
+    canvas.addEventListener("mousedown", (ev) => {{
+      const m = canvas._chartMeta;
+      if (!m || ev.button !== 0) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      if (mx >= m.pad.l && mx <= m.pad.l + m.pw) {{
+        dragging = true;
+        dragStartPx = mx;
+      }}
+    }});
+
     canvas.addEventListener("mousemove", (ev) => {{
       const m = canvas._chartMeta;
       if (!m) return;
       const rect = canvas.getBoundingClientRect();
       const mx = ev.clientX - rect.left;
-      if (mx < m.pad.l || mx > m.pad.l + m.pw) {{
+      if (dragging) {{
+        const clamped = Math.max(m.pad.l, Math.min(m.pad.l + m.pw, mx));
+        redraw({{ dragRange: [dragStartPx, clamped] }});
         tooltip.style.display = "none";
         return;
       }}
+      if (mx < m.pad.l || mx > m.pad.l + m.pw) {{
+        tooltip.style.display = "none";
+        redraw();
+        return;
+      }}
       const targetX = m.xmin + ((mx - m.pad.l) / m.pw) * (m.xmax - m.xmin);
+      redraw({{ hoverX: targetX }});
       const rows = [];
       for (const ln of m.transformed) {{
         let best = null, bestDist = Infinity;
@@ -555,17 +796,44 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
         }}
         if (best) {{
           const stdStr = best[2] > 0 ? ` ± ${{fmtNum(best[2])}}` : "";
-          rows.push(`<div style="display:flex;gap:8px;justify-content:space-between"><span style="color:${{ln.color}}">● ${{esc(ln.label)}}</span><span>${{fmtNum(best[3])}}${{stdStr}} @ ${{fmtNum(best[0])}}</span></div>`);
+          rows.push(`<div style="display:flex;gap:10px;justify-content:space-between"><span style="color:${{ln.color}}">● ${{esc(ln.label)}}</span><span>${{fmtNum(best[3])}}${{stdStr}} @ ${{fmtNum(best[0])}}</span></div>`);
         }}
       }}
       if (rows.length) {{
-        tooltip.innerHTML = `<div style="font-weight:700;margin-bottom:4px">${{esc(m.title)}}</div>` + rows.join("");
+        tooltip.innerHTML = `<div style="font-weight:700;margin-bottom:4px">${{esc(metric)}}</div>` + rows.join("");
         tooltip.style.display = "block";
-        tooltip.style.left = Math.min(window.innerWidth - 360, ev.clientX + 14) + "px";
-        tooltip.style.top = Math.min(window.innerHeight - 180, ev.clientY + 14) + "px";
+        tooltip.style.left = Math.min(window.innerWidth - 380, ev.clientX + 14) + "px";
+        tooltip.style.top = Math.min(window.innerHeight - 190, ev.clientY + 14) + "px";
       }}
     }});
-    canvas.addEventListener("mouseleave", () => {{ tooltip.style.display = "none"; }});
+
+    const finishDrag = (ev) => {{
+      if (!dragging) return;
+      dragging = false;
+      const m = canvas._chartMeta;
+      if (!m) return;
+      const rect = canvas.getBoundingClientRect();
+      const endPx = Math.max(m.pad.l, Math.min(m.pad.l + m.pw, ev.clientX - rect.left));
+      if (Math.abs(endPx - dragStartPx) > 10) {{
+        const x0 = m.xmin + ((Math.min(dragStartPx, endPx) - m.pad.l) / m.pw) * (m.xmax - m.xmin);
+        const x1 = m.xmin + ((Math.max(dragStartPx, endPx) - m.pad.l) / m.pw) * (m.xmax - m.xmin);
+        setZoomFor(metric, [x0, x1]);
+      }} else {{
+        redraw();
+      }}
+    }};
+
+    canvas.addEventListener("mouseup", finishDrag);
+    canvas.addEventListener("mouseleave", () => {{
+      if (dragging) {{ dragging = false; }}
+      tooltip.style.display = "none";
+      redraw();
+    }});
+    canvas.addEventListener("dblclick", () => setZoomFor(metric, null));
+    if (zoomPill) {{
+      zoomPill.style.display = getZoomFor(metric) ? "block" : "none";
+      zoomPill.onclick = () => setZoomFor(metric, null);
+    }}
   }}
 
   function buildLinesForMetric(metric, seriesMap, runs) {{
@@ -573,14 +841,18 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     if (!state.groupMean) {{
       return runs
         .filter((r) => perRun[r.uid] && perRun[r.uid].length)
-        .map((r) => ({{
-          label: r.name,
-          color: state.colorMap.get(r.uid) || PALETTE[0],
-          points: emaSmooth(perRun[r.uid], state.smooth),
-          band: false,
-        }}));
+        .map((r) => {{
+          const raw = perRun[r.uid];
+          const smoothed = state.smooth > 0 ? emaSmooth(raw, state.smooth) : raw;
+          return {{
+            label: r.name,
+            color: state.colorMap.get(r.uid) || PALETTE[0],
+            points: smoothed,
+            rawPoints: state.smooth > 0 ? raw : null,
+            band: false,
+          }};
+        }});
     }}
-    // Aggregate runs by group into mean +/- std
     const groups = new Map();
     for (const r of runs) {{
       const pts = perRun[r.uid];
@@ -604,9 +876,30 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
         const std = ys.length > 1 ? Math.sqrt(ys.reduce((a, b) => a + (b - mean) ** 2, 0) / ys.length) : 0;
         return [x, mean, std];
       }});
-      lines.push({{ label: `${{gname}} (n=${{gobj.runs.length}})`, color: gobj.color, points: agg, band: true }});
+      lines.push({{ label: `${{gname}} (n=${{gobj.runs.length}})`, color: gobj.color, points: agg, rawPoints: null, band: true }});
     }}
     return lines;
+  }}
+
+  function openModal(metric) {{
+    state.modalMetric = metric;
+    $("chartModal").classList.add("open");
+    renderModalChart();
+  }}
+
+  function renderModalChart() {{
+    const m = state.modalMetric;
+    if (!m) return;
+    const seriesMap = state.tab === "system" ? state.sysSeries : state.series;
+    const lines = buildLinesForMetric(m, seriesMap, visibleRuns());
+    $("modalTitle").textContent = `${{m}}  (x=${{state.xAxis}})`;
+    const canvas = $("modalCanvas");
+    const clone = canvas.cloneNode(true);
+    canvas.parentNode.replaceChild(clone, canvas);
+    const pill = $("modalZoomPill");
+    attachChartInteractions(clone, m, lines, state.logY, pill);
+    requestAnimationFrame(() => drawChart(clone, lines, {{ logY: state.logY, title: m, zoom: getZoomFor(m) }}));
+    $("modalPngBtn").onclick = () => exportChartPng(m, lines, state.logY);
   }}
 
   function renderChartsPanel(metricList, seriesMap) {{
@@ -632,7 +925,6 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
       return;
     }}
 
-    // Group metrics by prefix before `/` or `.`
     const sections = new Map();
     for (const m of list) {{
       const sep = m.includes("/") ? "/" : (m.includes(".") ? "." : "");
@@ -645,11 +937,12 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     for (const [sec, ms] of sections.entries()) {{
       const hdr = document.createElement("div");
       hdr.className = "section-hdr";
-      hdr.textContent = `${{sec}} (${{ms.length}})`;
+      hdr.innerHTML = `<span>${{esc(sec)}} (${{ms.length}})</span>`;
       content.appendChild(hdr);
 
       const grid = document.createElement("div");
       grid.className = "chart-grid";
+      grid.style.setProperty("--cols", String(state.cols));
       content.appendChild(grid);
 
       for (const m of ms) {{
@@ -658,25 +951,48 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
         const card = document.createElement("div");
         card.className = "card";
         const latest = lines.map((l) => l.points[l.points.length - 1][1]);
-        const statTxt = `latest: ${{fmtNum(Math.min(...latest))}} .. ${{fmtNum(Math.max(...latest))}}`;
-        card.innerHTML = `<div class="card-hdr"><span class="card-title">${{esc(m)}}</span><span class="card-stat">${{esc(statTxt)}}</span></div><div class="canvas-wrap"><canvas></canvas></div>`;
+        const statTxt = `${{fmtNum(Math.min(...latest))}} .. ${{fmtNum(Math.max(...latest))}}`;
+        card.innerHTML = `
+          <div class="card-hdr">
+            <span class="card-title">${{esc(m)}}</span>
+            <div class="card-actions">
+              <span class="card-stat">${{esc(statTxt)}}</span>
+              <button class="icon-btn png-btn" title="Export chart PNG">↓PNG</button>
+              <button class="icon-btn exp-btn" title="Expand fullscreen">⤢</button>
+            </div>
+          </div>
+          <div class="canvas-wrap"><canvas></canvas><span class="zoom-pill">Reset Zoom</span></div>`;
         grid.appendChild(card);
         const canvas = card.querySelector("canvas");
-        attachHover(canvas);
-        requestAnimationFrame(() => drawChart(canvas, lines, {{ logY: state.logY, title: m }}));
+        const pill = card.querySelector(".zoom-pill");
+        card.querySelector(".png-btn").addEventListener("click", () => exportChartPng(m, lines, state.logY));
+        card.querySelector(".exp-btn").addEventListener("click", () => openModal(m));
+        attachChartInteractions(canvas, m, lines, state.logY, pill);
+        requestAnimationFrame(() => drawChart(canvas, lines, {{ logY: state.logY, title: m, zoom: getZoomFor(m) }}));
       }}
     }}
   }}
 
   function renderMedia() {{
     const runs = new Map(visibleRuns().map((r) => [r.uid, r]));
-    const items = state.media.filter((m) => runs.has(m.run_uid));
+    const allItems = state.media.filter((m) => runs.has(m.run_uid));
     const content = $("content");
-    if (!items.length) {{
+    if (!allItems.length) {{
       content.innerHTML = `<div class="empty">No images, videos, audio, or tables found in visible runs.</div>`;
       return;
     }}
-    content.innerHTML = `<div class="media-grid">` + items.map((m) => {{
+    const keys = [...new Set(allItems.map((m) => m.key))].sort();
+    const items = state.mediaKeyFilter ? allItems.filter((m) => m.key === state.mediaKeyFilter) : allItems;
+
+    const filterBar = `<div style="margin-bottom:12px;display:flex;gap:10px;align-items:center">
+      <label>Media key: <select id="mediaKeySel">
+        <option value="">All keys (${{keys.length}})</option>
+        ${{keys.map((k) => `<option value="${{esc(k)}}" ${{k === state.mediaKeyFilter ? "selected" : ""}}>${{esc(k)}}</option>`).join("")}}
+      </select></label>
+      <span style="color:var(--muted);font-size:12px">${{items.length}} items</span>
+    </div>`;
+
+    content.innerHTML = filterBar + `<div class="media-grid">` + items.map((m) => {{
       const r = runs.get(m.run_uid);
       const src = m.data_uri || `/api/media/${{encodeURIComponent(m.run_uid)}}/${{m.rel_path.split("/").map(encodeURIComponent).join("/")}}`;
       let body = "";
@@ -688,17 +1004,23 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
         body = `<audio controls src="${{src}}" style="width:100%"></audio>`;
       }} else if (m.kind === "table" && m.table_data) {{
         const cols = m.table_data.columns || [];
-        const rows = (m.table_data.data || []).slice(0, 8);
-        body = `<div style="overflow:auto;max-height:200px"><table><thead><tr>${{cols.map((c) => `<th>${{esc(c)}}</th>`).join("")}}</tr></thead><tbody>${{rows.map((rw) => `<tr>${{rw.map((v) => `<td>${{esc(v)}}</td>`).join("")}}</tr>`).join("")}}</tbody></table></div>`;
+        const rows = (m.table_data.data || []).slice(0, 10);
+        body = `<div style="overflow:auto;max-height:210px"><table><thead><tr>${{cols.map((c) => `<th>${{esc(c)}}</th>`).join("")}}</tr></thead><tbody>${{rows.map((rw) => `<tr>${{rw.map((v) => `<td>${{esc(v)}}</td>`).join("")}}</tr>`).join("")}}</tbody></table></div>`;
       }} else {{
         body = `<a href="${{src}}" target="_blank" style="color:var(--accent2)">Open ${{esc(m.rel_path)}}</a>`;
       }}
+      const dim = m.width && m.height ? ` · ${{m.width}}×${{m.height}}` : "";
       return `<div class="card media-card">
-        <div class="card-hdr"><span class="card-title">${{esc(m.key)}}</span><span class="card-stat">step ${{m.step}}</span></div>
+        <div class="card-hdr"><span class="card-title">${{esc(m.key)}}</span><span class="card-stat">step ${{m.step}}${{dim}}</span></div>
         <div style="font-size:11px;color:var(--muted)">${{esc(r.name)}}${{m.caption ? " · " + esc(m.caption) : ""}}</div>
         ${{body}}
       </div>`;
     }}).join("") + `</div>`;
+
+    $("mediaKeySel").addEventListener("change", (e) => {{
+      state.mediaKeyFilter = e.target.value;
+      renderMedia();
+    }});
   }}
 
   function renderConfigAndSummary() {{
@@ -718,18 +1040,32 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
       return `<tr class="${{differs ? "diff-row" : ""}}"><td>${{esc(k)}}</td>${{runs.map((r) => `<td>${{esc(fmtNum((r.config||{{}})[k]))}}</td>`).join("")}}</tr>`;
     }}).join("");
 
-    const sumRows = sumKeys.map((k) => `<tr><td>${{esc(k)}}</td>${{runs.map((r) => `<td>${{esc(fmtNum((r.summary||{{}})[k]))}}</td>`).join("")}}</tr>`).join("");
+    const sumRows = sumKeys.map((k) => {{
+      const nums = runs.map((r) => (typeof (r.summary || {{}})[k] === "number" ? (r.summary || {{}})[k] : null));
+      const finite = nums.filter((v) => v !== null && Number.isFinite(v));
+      let bestVal = null;
+      if (finite.length > 1) {{
+        if (LOWER_IS_BETTER.test(k)) bestVal = Math.min(...finite);
+        else if (HIGHER_IS_BETTER.test(k)) bestVal = Math.max(...finite);
+      }}
+      return `<tr><td>${{esc(k)}}</td>${{runs.map((r, idx) => {{
+        const v = (r.summary || {{}})[k];
+        const isBest = bestVal !== null && nums[idx] === bestVal;
+        return `<td class="${{isBest ? "best-cell" : ""}}">${{esc(fmtNum(v))}}</td>`;
+      }}).join("")}}</tr>`;
+    }}).join("");
 
     content.innerHTML = `
-      <div style="margin-bottom:10px;display:flex;align-items:center;gap:12px">
-        <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="diffOnlyChk" ${{state.diffOnly ? "checked" : ""}} /> Highlight &amp; show differing config keys only</label>
+      <div style="margin-bottom:10px;display:flex;align-items:center;gap:14px">
+        <label style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" id="diffOnlyChk" ${{state.diffOnly ? "checked" : ""}} /> Show differing config keys only</label>
+        <span style="color:var(--muted);font-size:11px">Green cells highlight best loss (min) / acc-score (max) across selected runs.</span>
       </div>
-      <div class="section-hdr">Hyperparameters / Config (${{cfgKeys.length}} keys)</div>
+      <div class="section-hdr"><span>Hyperparameters / Config (${{cfgKeys.length}} keys)</span></div>
       <div style="overflow:auto;margin-bottom:18px"><table>
         <thead><tr><th>Key</th>${{runs.map((r) => `<th><span style="color:${{state.colorMap.get(r.uid)}}">●</span> ${{esc(r.name)}}</th>`).join("")}}</tr></thead>
         <tbody>${{cfgRows || '<tr><td colspan="99" style="color:var(--muted)">All config keys are identical across selected runs.</td></tr>'}}</tbody>
       </table></div>
-      <div class="section-hdr">Summary Metrics (${{sumKeys.length}} keys)</div>
+      <div class="section-hdr"><span>Summary Metrics (${{sumKeys.length}} keys)</span></div>
       <div style="overflow:auto"><table>
         <thead><tr><th>Metric</th>${{runs.map((r) => `<th><span style="color:${{state.colorMap.get(r.uid)}}">●</span> ${{esc(r.name)}}</th>`).join("")}}</tr></thead>
         <tbody>${{sumRows || '<tr><td colspan="99" style="color:var(--muted)">No summary values.</td></tr>'}}</tbody>
@@ -793,14 +1129,42 @@ tr.diff-row td {{ background: rgba(245, 158, 11, 0.10); }}
     renderMain();
   }});
   $("metricSearch").addEventListener("input", (e) => {{ state.metricFilter = e.target.value; renderMain(); }});
-  $("xAxisSel").addEventListener("change", async (e) => {{ state.xAxis = e.target.value; await loadCurrentTabData(); renderMain(); }});
+  $("xAxisSel").addEventListener("change", async (e) => {{
+    state.xAxis = e.target.value;
+    state.globalZoom = null;
+    state.chartZooms.clear();
+    await loadCurrentTabData();
+    renderMain();
+  }});
   $("smoothRange").addEventListener("input", (e) => {{ state.smooth = parseFloat(e.target.value); $("smoothVal").textContent = state.smooth.toFixed(2); renderMain(); }});
   $("logScaleChk").addEventListener("change", (e) => {{ state.logY = e.target.checked; renderMain(); }});
   $("groupMeanChk").addEventListener("change", (e) => {{ state.groupMean = e.target.checked; renderMain(); }});
+  $("syncZoomChk").addEventListener("change", (e) => {{ state.syncZoom = e.target.checked; renderMain(); }});
+  $("colsSel").addEventListener("change", (e) => {{ state.cols = parseInt(e.target.value, 10) || 2; renderMain(); }});
   $("themeBtn").addEventListener("click", () => {{ document.body.classList.toggle("light"); renderMain(); }});
   $("refreshBtn").addEventListener("click", () => loadAll(true));
   $("exportBtn").addEventListener("click", () => {{ window.location.href = "/api/export.html"; }});
-  window.addEventListener("resize", () => {{ if (state.tab === "charts" || state.tab === "system") renderMain(); }});
+  $("modalCloseBtn").addEventListener("click", () => {{ $("chartModal").classList.remove("open"); state.modalMetric = null; }});
+  $("chartModal").addEventListener("click", (e) => {{ if (e.target === $("chartModal")) {{ $("chartModal").classList.remove("open"); state.modalMetric = null; }} }});
+  window.addEventListener("resize", () => {{
+    if (state.tab === "charts" || state.tab === "system") renderMain();
+    if (state.modalMetric) renderModalChart();
+  }});
+  window.addEventListener("keydown", (e) => {{
+    if (e.key === "/" && document.activeElement.tagName !== "INPUT") {{
+      e.preventDefault();
+      $("metricSearch").focus();
+    }} else if (e.key === "Escape") {{
+      if (state.modalMetric) {{
+        $("chartModal").classList.remove("open");
+        state.modalMetric = null;
+      }} else if (state.globalZoom || state.chartZooms.size) {{
+        state.globalZoom = null;
+        state.chartZooms.clear();
+        renderMain();
+      }}
+    }}
+  }});
 
   loadAll(false);
   if (!BOOT.static && BOOT.pollIntervalMs > 0) {{
