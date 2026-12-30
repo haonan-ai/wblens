@@ -2,6 +2,13 @@
 
 All notable changes to `wblens` will be documented in this file.
 
+## [0.3.0] - 2026-12-30
+
+### Added
+- **`wblens summary [path]` leaderboard with Unicode sparklines & Markdown export**: Ranks multi-run offline sweeps by any metric (`--sort-by`, smart ascending for loss / descending for accuracy, `--asc`/`--desc`), automatically surfaces differing hyperparameters, draws inline 8-level Unicode sparklines (`▁▂▃▄▅▆▇█`), and exports copy-pasteable GFM Markdown tables (`--markdown` / `--md`) or `--json`.
+- **`wblens check [path]` training anomaly & health detector**: Captures `NaN`/`Infinity`/`-Infinity` (both IEEE floats and W&B JSON string tokens) into a dedicated SQLite `non_finite` table (`SCHEMA_VERSION = 3`) and flags `NON_FINITE`, `CRASHED` (non-zero exit code), `ZERO_STEPS`, `LOSS_SPIKE` (configurable `--spike-factor` over trailing median), and `PARSE_WARNING`, with CI-ready `--strict` / `--fail-on-warn` exit codes.
+- **`wblens diff --markdown` & `--cache` on CLI read commands**: Emit GitHub-Flavored Markdown tables from `wblens diff` and reuse persistent SQLite caches (`--cache auto`) across `ls`, `summary`, `check`, and `diff`.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

@@ -54,7 +54,7 @@ def _resolve_cache_db(root: Path, cache_arg: str | None) -> str:
 
 def _cmd_ls(args: argparse.Namespace) -> int:
     root = Path(args.path).expanduser()
-    store = RunStore(root)
+    store = RunStore(root, db_path=_resolve_cache_db(root, args.cache))
     try:
         store.scan()
         runs = store.list_runs(project=args.project, run_group=args.group)
@@ -138,7 +138,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_diff(args: argparse.Namespace) -> int:
     root = Path(args.path).expanduser()
-    store = RunStore(root)
+    store = RunStore(root, db_path=_resolve_cache_db(root, args.cache))
     try:
         store.scan()
         try:
@@ -154,6 +154,30 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         return 0
 
     ra, rb = diff["run_a"], diff["run_b"]
+    if args.markdown:
+        print(f"## wblens diff: `{ra['name']}` vs `{rb['name']}`\n")
+        print(f"- **A**: `{ra['name']}` (`{ra['run_id']}`, {ra['steps']} steps, `{ra['state']}`)")
+        print(f"- **B**: `{rb['name']}` (`{rb['run_id']}`, {rb['steps']} steps, `{rb['state']}`)\n")
+        print(f"### Config Differences ({len(diff['config_diff'])})\n")
+        if diff["config_diff"]:
+            print("| Key | A | B |")
+            print("| :--- | :--- | :--- |")
+            for row in diff["config_diff"]:
+                print(f"| `{row['key']}` | `{_fmt_val(row['a'])}` | `{_fmt_val(row['b'])}` |")
+        else:
+            print("*(identical configs)*")
+        print(f"\n### Scalar Metrics ({len(diff['metrics_diff'])})\n")
+        if diff["metrics_diff"]:
+            print("| Metric | A (last) | B (last) | Delta | Change |")
+            print("| :--- | ---: | ---: | ---: | ---: |")
+            for row in diff["metrics_diff"]:
+                delta_s = _fmt_val(row["delta"]) if row["delta"] is not None else "-"
+                pct_s = f"{row['pct_change']:+.1f}%" if row["pct_change"] is not None else "-"
+                print(
+                    f"| `{row['metric']}` | {_fmt_val(row['a_last'])} | {_fmt_val(row['b_last'])} | {delta_s} | {pct_s} |"
+                )
+        return 0
+
     print(f"A: {ra['name']} ({ra['run_id']}, {ra['steps']} steps, {ra['state']})")
     print(f"B: {rb['name']} ({rb['run_id']}, {rb['steps']} steps, {rb['state']})")
 
@@ -180,6 +204,124 @@ def _cmd_diff(args: argparse.Namespace) -> int:
                 f"{delta_s:>12} "
                 f"{pct_s:>10}"
             )
+    return 0
+
+
+def _cmd_summary(args: argparse.Namespace) -> int:
+    root = Path(args.path).expanduser()
+    store = RunStore(root, db_path=_resolve_cache_db(root, args.cache))
+    asc: bool | None = True if args.asc else (False if args.desc else None)
+    try:
+        store.scan()
+        data = store.summarize_runs(
+            project=args.project,
+            run_group=args.group,
+            metric_pattern=args.metrics,
+            sort_by=args.sort_by,
+            ascending=asc,
+            sparkline_width=args.sparkline_width,
+        )
+    finally:
+        store.close()
+
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    runs = data["runs"]
+    if not runs:
+        print(f"No .wandb runs found under {root}")
+        return 0
+
+    cfg_cols = data["diff_config_keys"][: args.max_config_cols]
+    metric_cols = data["metrics"][: args.max_metrics]
+    if args.sort_by and args.sort_by in data["metrics"] and args.sort_by not in metric_cols:
+        metric_cols = [args.sort_by] + metric_cols[:-1]
+
+    if args.markdown:
+        headers = ["Run", "State", "Steps"] + [f"`{k}`" for k in cfg_cols]
+        for m in metric_cols:
+            headers.append(f"`{m}`")
+        print("| " + " | ".join(headers) + " |")
+        print("| " + " | ".join([":---", ":---:", "---:"] + [":---"] * len(cfg_cols) + ["---:"] * len(metric_cols)) + " |")
+        for r in runs:
+            cells = [f"`{r['name']}`", r["state"], str(r["steps"])]
+            for k in cfg_cols:
+                cells.append(_fmt_val(r["diff_config"].get(k)))
+            for m in metric_cols:
+                ms = r["metrics"].get(m)
+                if not ms:
+                    cells.append("-")
+                elif args.sparklines:
+                    cells.append(f"{_fmt_val(ms['last'])} `{ms['sparkline']}`")
+                else:
+                    cells.append(_fmt_val(ms["last"]))
+            print("| " + " | ".join(cells) + " |")
+        return 0
+
+    # Compact SSH-friendly terminal leaderboard with Unicode sparklines
+    cols: list[tuple[str, int, bool]] = [("RUN", 22, False), ("STATE", 8, False), ("STEPS", 6, True)]
+    for k in cfg_cols:
+        cols.append((k[:14], 14, False))
+    m_width = 10 + (args.sparkline_width + 1 if args.sparklines else 0)
+    for m in metric_cols:
+        cols.append((m[:m_width], max(len(m[:m_width]), m_width), True))
+
+    hdr_line = "  ".join(f"{name:>{w}}" if right else f"{name:<{w}}" for name, w, right in cols)
+    print(hdr_line)
+    print("-" * len(hdr_line))
+    for r in runs:
+        row_cells = [
+            f"{r['name'][:22]:<22}",
+            f"{r['state'][:8]:<8}",
+            f"{r['steps']:>6}",
+        ]
+        for k in cfg_cols:
+            row_cells.append(f"{_fmt_val(r['diff_config'].get(k))[:14]:<14}")
+        for idx_m, m in enumerate(metric_cols):
+            w = cols[3 + len(cfg_cols) + idx_m][1]
+            ms = r["metrics"].get(m)
+            if not ms:
+                txt = "-"
+            elif args.sparklines:
+                txt = f"{_fmt_val(ms['last'])} {ms['sparkline']}"
+            else:
+                txt = _fmt_val(ms["last"])
+            row_cells.append(f"{txt:>{w}}")
+        print("  ".join(row_cells))
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    root = Path(args.path).expanduser()
+    store = RunStore(root, db_path=_resolve_cache_db(root, args.cache))
+    try:
+        store.scan()
+        res = store.check_runs(
+            project=args.project,
+            run_group=args.group,
+            spike_factor=args.spike_factor,
+            min_steps=args.min_steps,
+        )
+    finally:
+        store.close()
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"wblens check: {res['runs_checked']} run(s) checked — "
+            f"{res['errors']} error(s), {res['warnings']} warning(s)"
+        )
+        for f in res["findings"]:
+            print(f"  [{f['severity']:<5}] {f['code']:<13} {f['message']}")
+        if not res["findings"]:
+            print("  All runs look healthy (no NaN/Inf, crashes, zero-step runs, or loss spikes).")
+
+    if args.fail_on_warn and (res["errors"] > 0 or res["warnings"] > 0):
+        return 1
+    if args.strict and res["errors"] > 0:
+        return 1
     return 0
 
 
@@ -309,8 +451,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")
     p_ls.add_argument("--project", default=None, help="Filter by project name")
     p_ls.add_argument("--group", default=None, help="Filter by run group")
+    p_ls.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto'")
     p_ls.add_argument("--json", action="store_true", help="Emit JSON output")
     p_ls.set_defaults(func=_cmd_ls)
+
+    p_sum = sub.add_parser("summary", help="Print a multi-run leaderboard with sparklines or Markdown table")
+    p_sum.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")
+    p_sum.add_argument("--project", default=None, help="Filter by project name")
+    p_sum.add_argument("--group", default=None, help="Filter by run group")
+    p_sum.add_argument("--metrics", default=None, help="Regex filter for scalar metric names")
+    p_sum.add_argument("--sort-by", default=None, help="Sort leaderboard by this metric's last value")
+    p_sum.add_argument("--asc", action="store_true", help="Force ascending sort order")
+    p_sum.add_argument("--desc", action="store_true", help="Force descending sort order")
+    p_sum.add_argument("--max-metrics", type=int, default=4, help="Max metric columns to display (default: 4)")
+    p_sum.add_argument("--max-config-cols", type=int, default=4, help="Max differing config columns (default: 4)")
+    p_sum.add_argument("--sparkline-width", type=int, default=8, help="Sparkline character width (default: 8)")
+    p_sum.add_argument("--no-sparklines", dest="sparklines", action="store_false", default=True, help="Hide Unicode sparklines")
+    p_sum.add_argument("--markdown", "--md", action="store_true", help="Emit GitHub-Flavored Markdown table")
+    p_sum.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto'")
+    p_sum.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_sum.set_defaults(func=_cmd_summary)
+
+    p_chk = sub.add_parser("check", help="Detect NaN/Inf values, crashes, zero-step runs, and loss spikes")
+    p_chk.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")
+    p_chk.add_argument("--project", default=None, help="Filter by project name")
+    p_chk.add_argument("--group", default=None, help="Filter by run group")
+    p_chk.add_argument("--spike-factor", type=float, default=5.0, help="Loss spike multiplier over trailing median (default: 5.0)")
+    p_chk.add_argument("--min-steps", type=int, default=1, help="Minimum expected logged steps (default: 1)")
+    p_chk.add_argument("--strict", action="store_true", help="Exit 1 if any ERROR finding is detected")
+    p_chk.add_argument("--fail-on-warn", action="store_true", help="Exit 1 if any ERROR or WARN finding is detected")
+    p_chk.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto'")
+    p_chk.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_chk.set_defaults(func=_cmd_check)
 
     p_ins = sub.add_parser("inspect", help="Inspect a single .wandb run's config, summary, metrics, and logs")
     p_ins.add_argument("path", help="Path to run directory / .wandb file, or run_id / name in cwd")
@@ -322,6 +494,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("run_a", help="Run A id, name, or uid")
     p_diff.add_argument("run_b", help="Run B id, name, or uid")
     p_diff.add_argument("--path", default=".", help="Root path to scan (default: .)")
+    p_diff.add_argument("--markdown", "--md", action="store_true", help="Emit GitHub-Flavored Markdown tables")
+    p_diff.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto'")
     p_diff.add_argument("--json", action="store_true", help="Emit JSON output")
     p_diff.set_defaults(func=_cmd_diff)
 

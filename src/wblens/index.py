@@ -9,6 +9,7 @@ import os
 import random
 import re
 import sqlite3
+import statistics
 import struct
 import threading
 import time
@@ -18,7 +19,11 @@ from typing import Any
 
 from .datastore import WandbWriter, read_wandb_records
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+NON_FINITE_TOKENS = frozenset({"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"})
+SPARKLINE_CHARS = "▁▂▃▄▅▆▇█"
+LOWER_BETTER_RE = re.compile(r"(?:^|[/._-])(loss|err|error|nll|ppl|perplexity|mse|mae|rmse|bpb|wer|cer|fid)(?:$|[/._-])", re.I)
 
 MEDIA_EXTENSIONS: dict[str, str] = {
     ".png": "image",
@@ -57,6 +62,51 @@ def _safe_is_dir(p: Path) -> bool:
 
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _non_finite_label(val: Any) -> str | None:
+    if isinstance(val, float) and not math.isfinite(val):
+        if math.isnan(val):
+            return "NaN"
+        return "Infinity" if val > 0 else "-Infinity"
+    if isinstance(val, str):
+        tok = val.strip().lower()
+        if tok in NON_FINITE_TOKENS:
+            if "nan" in tok:
+                return "NaN"
+            return "-Infinity" if tok.startswith("-") else "Infinity"
+    return None
+
+
+def is_lower_better_metric(metric: str) -> bool:
+    return bool(LOWER_BETTER_RE.search(metric))
+
+
+def render_sparkline(values: list[float], width: int = 10) -> str:
+    """Render a compact Unicode block sparkline for terminal/Markdown metric trends."""
+    if not values or width <= 0:
+        return ""
+    if len(values) > width:
+        sampled: list[float] = []
+        n = len(values)
+        for i in range(width):
+            lo = int(i * n / width)
+            hi = max(lo + 1, int((i + 1) * n / width))
+            chunk = values[lo:hi]
+            sampled.append(sum(chunk) / len(chunk))
+    else:
+        sampled = values
+    mn = min(sampled)
+    mx = max(sampled)
+    span = mx - mn
+    if span <= 0.0:
+        return SPARKLINE_CHARS[3] * len(sampled)
+    chars = []
+    max_idx = len(SPARKLINE_CHARS) - 1
+    for v in sampled:
+        idx = int(round(((v - mn) / span) * max_idx))
+        chars.append(SPARKLINE_CHARS[max(0, min(max_idx, idx))])
+    return "".join(chars)
 
 
 def lttb_downsample(
@@ -245,6 +295,7 @@ class RunStore:
                     DROP TABLE IF EXISTS sys_metrics;
                     DROP TABLE IF EXISTS logs;
                     DROP TABLE IF EXISTS media;
+                    DROP TABLE IF EXISTS non_finite;
                     """
                 )
             self._conn.executescript(
@@ -320,6 +371,14 @@ class RunStore:
                     height INTEGER NOT NULL,
                     UNIQUE(run_uid, rel_path)
                 );
+
+                CREATE TABLE IF NOT EXISTS non_finite (
+                    run_uid TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    raw_value TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_non_finite_rm ON non_finite(run_uid, metric, step);
                 """
             )
             self._conn.commit()
@@ -433,6 +492,7 @@ class RunStore:
                     warnings = warnings[-30:]
 
                 scalar_batch: list[tuple[Any, ...]] = []
+                non_finite_batch: list[tuple[Any, ...]] = []
                 sys_batch: list[tuple[Any, ...]] = []
                 log_batch: list[tuple[Any, ...]] = []
                 media_batch: list[tuple[Any, ...]] = []
@@ -526,6 +586,8 @@ class RunStore:
                             if _is_finite_number(v):
                                 scalar_batch.append((uid, k, step_val, rt_val, ts_val, float(v)))
                                 summary[k] = float(v)
+                            elif (nf_lbl := _non_finite_label(v)) is not None:
+                                non_finite_batch.append((uid, k, step_val, nf_lbl))
                             elif isinstance(v, dict):
                                 self._extract_media_from_item(uid, k, step_val, v, media_batch)
                     elif rec.kind == "stats":
@@ -564,6 +626,11 @@ class RunStore:
                     self._conn.executemany(
                         "INSERT INTO scalars(run_uid, metric, step, runtime, ts, value) VALUES (?, ?, ?, ?, ?, ?)",
                         scalar_batch,
+                    )
+                if non_finite_batch:
+                    self._conn.executemany(
+                        "INSERT INTO non_finite(run_uid, metric, step, raw_value) VALUES (?, ?, ?, ?)",
+                        non_finite_batch,
                     )
                 if sys_batch:
                     self._conn.executemany(
@@ -649,6 +716,7 @@ class RunStore:
 
     def _clear_run_data(self, uid: str) -> None:
         self._conn.execute("DELETE FROM scalars WHERE run_uid = ?", (uid,))
+        self._conn.execute("DELETE FROM non_finite WHERE run_uid = ?", (uid,))
         self._conn.execute("DELETE FROM sys_metrics WHERE run_uid = ?", (uid,))
         self._conn.execute("DELETE FROM logs WHERE run_uid = ?", (uid,))
         self._conn.execute("DELETE FROM media WHERE run_uid = ?", (uid,))
@@ -1074,6 +1142,223 @@ class RunStore:
             "run_b": {"uid": rb["uid"], "run_id": rb["run_id"], "name": rb["name"], "state": rb["state"], "steps": rb["num_steps"]},
             "config_diff": config_diff,
             "metrics_diff": metrics_diff,
+        }
+
+    def summarize_runs(
+        self,
+        *,
+        project: str | None = None,
+        run_group: str | None = None,
+        metric_pattern: str | None = None,
+        sort_by: str | None = None,
+        ascending: bool | None = None,
+        sparkline_width: int = 10,
+    ) -> dict[str, Any]:
+        """Build a multi-run leaderboard with differing config keys, metric stats, and Unicode sparklines."""
+        runs = self.list_runs(project=project, run_group=run_group)
+        uids = [r["uid"] for r in runs]
+        metrics = self.list_metrics(run_uids=uids, pattern=metric_pattern)
+
+        # Find hyperparameters that differ across runs
+        all_cfg_keys = sorted({k for r in runs for k in r["config"]})
+        diff_config_keys: list[str] = []
+        if len(runs) > 1:
+            for k in all_cfg_keys:
+                vals = {json.dumps(r["config"].get(k), sort_keys=True, ensure_ascii=False) for r in runs}
+                if len(vals) > 1:
+                    diff_config_keys.append(k)
+
+        series = self.query_series(metrics, run_uids=uids, x_axis="step", max_points=max(80, sparkline_width * 8))
+        nf_counts: dict[str, int] = {}
+        if uids:
+            ph = ",".join("?" for _ in uids)
+            with self._lock:
+                for row in self._conn.execute(
+                    f"SELECT run_uid, COUNT(*) AS cnt FROM non_finite WHERE run_uid IN ({ph}) GROUP BY run_uid",
+                    uids,
+                ).fetchall():
+                    nf_counts[row["run_uid"]] = int(row["cnt"])
+
+        rows_out: list[dict[str, Any]] = []
+        for r in runs:
+            uid = r["uid"]
+            m_stats: dict[str, dict[str, Any]] = {}
+            for m in metrics:
+                pts = series.get(m, {}).get(uid, [])
+                if not pts:
+                    continue
+                ys = [pt[1] for pt in pts]
+                m_stats[m] = {
+                    "last": ys[-1],
+                    "min": min(ys),
+                    "max": max(ys),
+                    "sparkline": render_sparkline(ys, width=sparkline_width),
+                }
+            rows_out.append(
+                {
+                    "uid": uid,
+                    "run_id": r["run_id"],
+                    "project": r["project"],
+                    "name": r["name"],
+                    "group": r["group"],
+                    "state": r["state"],
+                    "steps": r["num_steps"],
+                    "runtime": r["runtime"],
+                    "non_finite_count": nf_counts.get(uid, 0),
+                    "diff_config": {k: r["config"].get(k) for k in diff_config_keys},
+                    "metrics": m_stats,
+                }
+            )
+
+        effective_asc = ascending
+        if sort_by:
+            if effective_asc is None:
+                effective_asc = is_lower_better_metric(sort_by)
+
+            def _sort_key(row: dict[str, Any]) -> tuple[int, float]:
+                ms = row["metrics"].get(sort_by)
+                if ms is None or ms.get("last") is None:
+                    return (1, 0.0)
+                val = float(ms["last"])
+                return (0, val if effective_asc else -val)
+
+            rows_out.sort(key=_sort_key)
+
+        return {
+            "runs": rows_out,
+            "diff_config_keys": diff_config_keys,
+            "metrics": metrics,
+            "sort_by": sort_by,
+            "ascending": effective_asc,
+        }
+
+    def check_runs(
+        self,
+        *,
+        project: str | None = None,
+        run_group: str | None = None,
+        spike_factor: float = 5.0,
+        min_steps: int = 1,
+    ) -> dict[str, Any]:
+        """Run deterministic health diagnostics (NaN/Inf, crashes, zero-step runs, loss spikes, parse warnings)."""
+        runs = self.list_runs(project=project, run_group=run_group)
+        uids = [r["uid"] for r in runs]
+        findings: list[dict[str, Any]] = []
+
+        nf_by_run: dict[str, list[dict[str, Any]]] = {}
+        if uids:
+            ph = ",".join("?" for _ in uids)
+            with self._lock:
+                for row in self._conn.execute(
+                    f"""
+                    SELECT run_uid, metric, COUNT(*) AS cnt, MIN(step) AS first_step, MAX(step) AS last_step,
+                           GROUP_CONCAT(DISTINCT raw_value) AS kinds
+                    FROM non_finite
+                    WHERE run_uid IN ({ph})
+                    GROUP BY run_uid, metric
+                    ORDER BY first_step ASC
+                    """,
+                    uids,
+                ).fetchall():
+                    nf_by_run.setdefault(row["run_uid"], []).append(dict(row))
+
+        for r in runs:
+            uid = r["uid"]
+            label = f"{r['name']} ({r['run_id']})"
+
+            for nf in nf_by_run.get(uid, []):
+                findings.append(
+                    {
+                        "code": "NON_FINITE",
+                        "severity": "ERROR",
+                        "run_id": r["run_id"],
+                        "run_name": r["name"],
+                        "metric": nf["metric"],
+                        "step": int(nf["first_step"]),
+                        "message": (
+                            f"{label}: metric `{nf['metric']}` logged {nf['cnt']} non-finite value(s) "
+                            f"({nf['kinds']}) starting at step {nf['first_step']}."
+                        ),
+                    }
+                )
+
+            if r["state"] == "crashed":
+                findings.append(
+                    {
+                        "code": "CRASHED",
+                        "severity": "ERROR",
+                        "run_id": r["run_id"],
+                        "run_name": r["name"],
+                        "metric": "",
+                        "step": r["num_steps"],
+                        "message": f"{label}: exited with non-zero code {r['exit_code']}.",
+                    }
+                )
+
+            if r["num_steps"] < min_steps:
+                findings.append(
+                    {
+                        "code": "ZERO_STEPS",
+                        "severity": "WARN",
+                        "run_id": r["run_id"],
+                        "run_name": r["name"],
+                        "metric": "",
+                        "step": r["num_steps"],
+                        "message": f"{label}: logged only {r['num_steps']} step(s) (expected >= {min_steps}).",
+                    }
+                )
+
+            if r["warnings"]:
+                findings.append(
+                    {
+                        "code": "PARSE_WARNING",
+                        "severity": "WARN",
+                        "run_id": r["run_id"],
+                        "run_name": r["name"],
+                        "metric": "",
+                        "step": r["num_steps"],
+                        "message": f"{label}: {len(r['warnings'])} .wandb read warning(s) (e.g. {r['warnings'][0]}).",
+                    }
+                )
+
+            # Loss spike detector on lower-is-better metrics
+            loss_metrics = [m for m in self.list_metrics(run_uids=[uid]) if is_lower_better_metric(m)]
+            if loss_metrics and spike_factor > 1.0:
+                series = self.query_series(loss_metrics, run_uids=[uid], x_axis="step", max_points=0)
+                for m in loss_metrics:
+                    pts = series.get(m, {}).get(uid, [])
+                    if len(pts) < 6:
+                        continue
+                    window: list[float] = []
+                    for step_f, val in pts:
+                        if len(window) >= 5:
+                            med = statistics.median(window[-20:])
+                            if med > 0.0 and val > med * spike_factor and (val - med) > 0.1:
+                                findings.append(
+                                    {
+                                        "code": "LOSS_SPIKE",
+                                        "severity": "WARN",
+                                        "run_id": r["run_id"],
+                                        "run_name": r["name"],
+                                        "metric": m,
+                                        "step": int(step_f),
+                                        "message": (
+                                            f"{label}: `{m}` spiked to {val:.4g} at step {int(step_f)} "
+                                            f"({val / med:.1f}x trailing median {med:.4g})."
+                                        ),
+                                    }
+                                )
+                                break
+                        window.append(val)
+
+        errors = sum(1 for f in findings if f["severity"] == "ERROR")
+        warnings = sum(1 for f in findings if f["severity"] == "WARN")
+        return {
+            "ok": errors == 0,
+            "runs_checked": len(runs),
+            "errors": errors,
+            "warnings": warnings,
+            "findings": findings,
         }
 
     def resolve_media_path(self, run_uid: str, rel_path: str) -> Path | None:

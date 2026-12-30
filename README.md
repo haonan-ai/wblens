@@ -31,8 +31,15 @@ python train.py
 # Live local dashboard with persistent SQLite cache for instant restarts
 uvx wblens watch ./wandb --cache auto
 
-# Or compare two runs directly in the terminal (config diff + metric deltas)
-uvx wblens diff baseline-lr3e4 cosine-warmup-s1 --path ./wandb
+# Or rank runs over SSH with Unicode sparklines / export a Markdown leaderboard
+uvx wblens summary ./wandb --sort-by eval/loss
+uvx wblens summary ./wandb --sort-by eval/loss --markdown
+
+# Auto-detect NaN/Inf values, crashes, zero-step runs, and loss spikes (CI-ready)
+uvx wblens check ./wandb --strict
+
+# Or compare two runs directly in the terminal (config diff + metric deltas, --markdown supported)
+uvx wblens diff baseline-lr3e4 cosine-warmup-s1 --path ./wandb --markdown
 ```
 Open `http://127.0.0.1:8765` (add `--allow-lan` to share over your lab LAN). Live runs auto-refresh incrementally as new records are appended to `.wandb`.
 
