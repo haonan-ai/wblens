@@ -81,6 +81,7 @@ Measured on a standard workstation using pure Python stdlib (`dependencies = []`
 | **50,000-step scale test** (`6.2 MiB` `.wandb`, **200,000 scalar points**) | Cold parse+index **`878 ms`** · LTTB 200k→3k **`230.7 ms`** · Warm `--cache auto` restart **`14.5 ms`** |
 | **Native TensorBoard `tfevents` export** (5,000 scalar events, 0 TF deps) | **`28.6 ms`**, verified loadable by official `tensorboard` `EventAccumulator` |
 | **Single-file interactive HTML report** (`97.4 KiB`, strict CSP, 0 CDN) | **`6.2 ms`**, verified 0 console/page errors & 0 external requests in Chromium |
+| **Live `wandb 0.32.0` anomaly check** (`float('nan')`, `float('inf')`, 12× loss spike, `exit_code=1`) | **100% detected** (`NON_FINITE`, `LOSS_SPIKE`, `CRASHED`) in `wblens check`, `/api/check`, and Web UI **Health** tab |
 
 ---
 
