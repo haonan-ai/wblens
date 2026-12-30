@@ -2,6 +2,12 @@
 
 All notable changes to `wblens` will be documented in this file.
 
+## [0.4.0] - 2026-12-30
+
+### Added
+- **Live Web UI Health Diagnostics tab + `/api/check` & `/api/summary` HTTP endpoints**: Surfaces `NON_FINITE` (NaN/Inf), `CRASHED`, `LOSS_SPIKE`, `ZERO_STEPS`, and `PARSE_WARNING` anomalies directly inside both the live `wblens watch` dashboard (with dynamic header badge) and single-file `wblens export` offline HTML reports.
+- **Verified against live `wandb 0.32.0` NaN/Inf/Spike/Crash offline runs**: Confirmed 100% end-to-end capture of `float("nan")`, `float("inf")`, 12× loss spikes, and `exit_code=1` from native `wandb.init(mode="offline")` binary `.wandb` logs.
+
 ## [0.3.0] - 2026-12-30
 
 ### Added

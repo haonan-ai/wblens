@@ -90,6 +90,7 @@ def build_static_report_html(
         "sys_series": sys_series,
         "media": media_out,
         "logs": logs_out,
+        "health": store.check_runs(),
     }
     return render_dashboard_html(
         title=title,

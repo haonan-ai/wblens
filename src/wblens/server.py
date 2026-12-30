@@ -137,6 +137,41 @@ def create_server(
                     self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
                 return
 
+            if path == "/api/check":
+                try:
+                    spike = float(qs.get("spike_factor", ["5.0"])[0])
+                    min_st = int(qs.get("min_steps", ["1"])[0])
+                except ValueError:
+                    self._send_json({"error": "Invalid numeric parameter"}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(
+                    store.check_runs(
+                        project=qs.get("project", [None])[0],
+                        run_group=qs.get("group", [None])[0],
+                        spike_factor=spike,
+                        min_steps=min_st,
+                    )
+                )
+                return
+
+            if path == "/api/summary":
+                asc_raw = qs.get("asc", [None])[0]
+                asc_val: bool | None = None
+                if asc_raw in {"1", "true", "yes"}:
+                    asc_val = True
+                elif asc_raw in {"0", "false", "no"}:
+                    asc_val = False
+                self._send_json(
+                    store.summarize_runs(
+                        project=qs.get("project", [None])[0],
+                        run_group=qs.get("group", [None])[0],
+                        metric_pattern=qs.get("metrics", [None])[0],
+                        sort_by=qs.get("sort_by", [None])[0],
+                        ascending=asc_val,
+                    )
+                )
+                return
+
             if path == "/api/media":
                 items = store.query_media()
                 enriched = []

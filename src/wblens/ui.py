@@ -225,6 +225,7 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
       <button class="tab-btn" data-tab="system">System</button>
       <button class="tab-btn" data-tab="media">Media</button>
       <button class="tab-btn" data-tab="config">Config &amp; Diff</button>
+      <button class="tab-btn" data-tab="health" id="healthTabBtn">Health</button>
       <button class="tab-btn" data-tab="logs">Logs</button>
     </div>
     <div class="hdr-actions">
@@ -309,6 +310,7 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
     sysSeries: {{}},
     media: [],
     mediaKeyFilter: "",
+    health: null,
     logsCache: {{}},
     selectedLogRun: "",
     diffOnly: true,
@@ -418,24 +420,28 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
       state.series = d.series || {{}};
       state.sysSeries = d.sys_series || {{}};
       state.media = d.media || [];
+      state.health = d.health || null;
       state.logsCache = d.logs || {{}};
       $("modeBadge").textContent = "STATIC REPORT";
       $("refreshBtn").style.display = "none";
       $("exportBtn").style.display = "none";
     }} else {{
       if (forceRescan) await fetch("/api/refresh", {{ method: "POST" }});
-      const [runsRes, mRes, smRes] = await Promise.all([
+      const [runsRes, mRes, smRes, hRes] = await Promise.all([
         apiGet("/api/runs"),
         apiGet("/api/metrics"),
         apiGet("/api/system_metrics"),
+        apiGet("/api/check"),
       ]);
       state.runs = runsRes.runs || [];
       state.stats = runsRes.stats || null;
       state.metrics = mRes.metrics || [];
       state.sysMetrics = smRes.metrics || [];
+      state.health = hRes || null;
       $("modeBadge").textContent = `LIVE · v${{BOOT.version}}`;
       await loadCurrentTabData();
     }}
+    updateHealthBadge();
     state.runs.forEach((r, i) => colorFor(r.uid, i));
     if (!state.selectedLogRun && state.runs.length) state.selectedLogRun = state.runs[0].uid;
     updateProjectSelect();
@@ -1099,12 +1105,44 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
     }});
   }}
 
+  function updateHealthBadge() {{
+    const btn = $("healthTabBtn");
+    if (!btn) return;
+    const h = state.health;
+    if (!h) {{ btn.textContent = "Health"; btn.style.color = ""; return; }}
+    const total = (h.errors || 0) + (h.warnings || 0);
+    if (total === 0) {{
+      btn.textContent = "Health ✓";
+      btn.style.color = "";
+    }} else {{
+      btn.textContent = `Health (${{total}})`;
+      btn.style.color = (h.errors || 0) > 0 ? "var(--err)" : "var(--warn)";
+    }}
+  }}
+
+  function renderHealth() {{
+    const el = $("content");
+    const h = state.health;
+    if (!h) {{ el.innerHTML = `<div class="empty">Health check data not loaded yet.</div>`; return; }}
+    const findings = h.findings || [];
+    if (!findings.length) {{
+      el.innerHTML = `<div class="card" style="padding:18px"><div style="color:var(--ok);font-weight:700;font-size:14px">All ${{h.runs_checked || 0}} run(s) look healthy</div><div style="color:var(--muted);margin-top:6px">No NaN/Inf non-finite metrics, non-zero exit crashes, zero-step stalls, loss spikes, or .wandb parse warnings detected.</div></div>`;
+      return;
+    }}
+    const rows = findings.map((f) => {{
+      const col = f.severity === "ERROR" ? "var(--err)" : "var(--warn)";
+      return `<tr><td style="color:${{col}};font-weight:700">${{esc(f.severity)}}</td><td><code>${{esc(f.code)}}</code></td><td>${{esc(f.run_name)}} <span style="color:var(--muted)">(${{esc(f.run_id)}})</span></td><td><code>${{esc(f.metric || "-")}}</code></td><td>${{esc(String(f.step))}}</td><td>${{esc(f.message)}}</td></tr>`;
+    }}).join("");
+    el.innerHTML = `<div class="card" style="padding:14px"><div style="margin-bottom:10px;font-weight:600">${{h.runs_checked || 0}} run(s) checked · <span style="color:var(--err)">${{h.errors || 0}} error(s)</span> · <span style="color:var(--warn)">${{h.warnings || 0}} warning(s)</span></div><div style="overflow:auto"><table class="tbl"><thead><tr><th>Severity</th><th>Code</th><th>Run</th><th>Metric</th><th>Step</th><th>Detail</th></tr></thead><tbody>${{rows}}</tbody></table></div></div>`;
+  }}
+
   function renderMain() {{
     $("chartToolbar").style.display = (state.tab === "charts" || state.tab === "system") ? "flex" : "none";
     if (state.tab === "charts") renderChartsPanel(state.metrics, state.series);
     else if (state.tab === "system") renderChartsPanel(state.sysMetrics, state.sysSeries);
     else if (state.tab === "media") renderMedia();
     else if (state.tab === "config") renderConfigAndSummary();
+    else if (state.tab === "health") renderHealth();
     else if (state.tab === "logs") renderLogs();
   }}
 

@@ -140,6 +140,39 @@ class TestV030SummaryAndCheck(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_v040_api_check_summary_and_health_tab_in_html(self) -> None:
+        import threading
+        import urllib.request
+
+        from wblens.export import build_static_report_html
+        from wblens.server import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            generate_demo_runs(root, num_steps=20)
+            store = RunStore(root)
+            store.scan()
+            server = create_server(store, host="127.0.0.1", port=0, poll_interval_s=0)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/check") as r:
+                    chk = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(chk["ok"])
+                    self.assertEqual(chk["runs_checked"], 4)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/summary?sort_by=eval/loss") as r:
+                    sm = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(len(sm["runs"]), 4)
+                    self.assertTrue(sm["ascending"])
+                html_doc = build_static_report_html(store)
+                self.assertIn("healthTabBtn", html_doc)
+                self.assertIn('"runs_checked":4', html_doc)
+            finally:
+                server.shutdown()
+                server.server_close()
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
