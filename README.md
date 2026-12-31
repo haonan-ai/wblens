@@ -38,6 +38,9 @@ uvx wblens summary ./wandb --sort-by eval/loss --markdown
 # Rank hyperparameter importance (Spearman/Pearson & categorical eta^2) across offline sweeps
 uvx wblens sweep ./wandb --metric eval/loss --markdown
 
+# Aggregate multi-seed ablations (mean ± std, 95% CI, Markdown or paper-ready LaTeX booktabs)
+uvx wblens group ./wandb --by scheduler --sort-by eval/loss --latex
+
 # Auto-detect NaN/Inf values, crashes, zero-step runs, and loss spikes (CI-ready)
 uvx wblens check ./wandb --strict --filter scheduler=cosine
 
@@ -124,6 +127,7 @@ wblens watch [PATH] [--host 127.0.0.1] [--allow-lan] [--port 8765] [--interval 3
 wblens ls [PATH] [--project P] [--group G] [--filter K=V] [--cache auto] [--json]
 wblens summary [PATH] [--sort-by METRIC] [--filter K=V] [--markdown] [--cache auto] [--json]
 wblens sweep [PATH] [--metric M] [--goal min|max] [--agg last|best|min|max] [--filter K=V] [--markdown] [--json]
+wblens group [PATH] [--by group|project|CONFIG_KEY] [--agg last|best|min|max] [--sort-by M] [--markdown] [--latex] [--json]
 wblens check [PATH] [--spike-factor 5.0] [--filter K=V] [--strict] [--fail-on-warn] [--json]
 wblens inspect <PATH_OR_RUN_ID> [--tail 40] [--json]
 wblens diff <RUN_A> <RUN_B> [--path .] [--markdown] [--cache auto] [--json]
