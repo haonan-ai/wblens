@@ -73,6 +73,7 @@ uvx wblens watch /tmp/wblens-demo/wandb
 | **零依赖 TensorBoard `tfevents` 导出**（5,000 条标量事件） | **`28.6 ms`**，已用官方 `tensorboard` `EventAccumulator` 100% 校验读通 |
 | **单文件交互 HTML 报告**（`97.4 KiB`，严格 CSP，0 外链） | **`6.2 ms`**，Chromium 真机 0 控制台报错、0 外部网络请求 |
 | **真机 `wandb 0.32.0` 异常检测**（`float('nan')` / `float('inf')` / 12× loss 尖峰 / `exit_code=1`） | **`100%` 精准捕获** `NON_FINITE` / `LOSS_SPIKE` / `CRASHED`（CLI + Web UI `Health` 面板同步展示） |
+| **超参重要性分析 (`wblens sweep`)**（10 组 × 5k 步 = 20 万点 + 真机 `wandb 0.32.0` 6 组 sweep） | 冷扫 **`826 ms`** · Spearman/$\eta^2$ 排行 **`70.8 ms`** · `--cache auto` 热启 **`83.9 ms`** · `92.4 MiB` 峰值内存 · **0 告警** |
 
 ---
 
