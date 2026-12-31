@@ -35,6 +35,9 @@ uvx wblens summary ./wandb --sort-by eval/loss --markdown
 # 零依赖超参重要性/相关性排行（Spearman/Pearson + 类别 eta²，直接找出影响 loss/acc 的关键超参）
 uvx wblens sweep ./wandb --metric eval/loss --markdown
 
+# 多随机种子消融聚合（按 group 或任意超参分组算均值 ± 标准差、95% CI，直接出 Markdown / 论文级 LaTeX booktabs）
+uvx wblens group ./wandb --by scheduler --sort-by eval/loss --latex
+
 # 自动体检训练异常（NaN/Inf、非零退出崩溃、0 步卡死、loss 尖峰；支持 --filter 与 CI --strict）
 uvx wblens check ./wandb --strict --filter scheduler=cosine
 
