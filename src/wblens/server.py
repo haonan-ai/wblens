@@ -168,6 +168,23 @@ def create_server(
                         metric_pattern=qs.get("metrics", [None])[0],
                         sort_by=qs.get("sort_by", [None])[0],
                         ascending=asc_val,
+                        filters=qs.get("filter") or None,
+                    )
+                )
+                return
+
+            if path == "/api/sweep":
+                runs_q = qs.get("runs", [""])[0]
+                run_uids = [u for u in runs_q.split(",") if u] if runs_q else None
+                self._send_json(
+                    store.analyze_sweep(
+                        metric=qs.get("metric", [None])[0],
+                        goal=qs.get("goal", [None])[0],
+                        agg=qs.get("agg", ["last"])[0],
+                        project=qs.get("project", [None])[0],
+                        run_group=qs.get("group", [None])[0],
+                        filters=qs.get("filter") or None,
+                        uids=run_uids,
                     )
                 )
                 return

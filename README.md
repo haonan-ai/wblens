@@ -35,8 +35,11 @@ uvx wblens watch ./wandb --cache auto
 uvx wblens summary ./wandb --sort-by eval/loss
 uvx wblens summary ./wandb --sort-by eval/loss --markdown
 
+# Rank hyperparameter importance (Spearman/Pearson & categorical eta^2) across offline sweeps
+uvx wblens sweep ./wandb --metric eval/loss --markdown
+
 # Auto-detect NaN/Inf values, crashes, zero-step runs, and loss spikes (CI-ready)
-uvx wblens check ./wandb --strict
+uvx wblens check ./wandb --strict --filter scheduler=cosine
 
 # Or compare two runs directly in the terminal (config diff + metric deltas, --markdown supported)
 uvx wblens diff baseline-lr3e4 cosine-warmup-s1 --path ./wandb --markdown
@@ -117,9 +120,12 @@ Measured on a standard workstation using pure Python stdlib (`dependencies = []`
 
 ```bash
 wblens watch [PATH] [--host 127.0.0.1] [--allow-lan] [--port 8765] [--interval 3] [--cache auto] [--open]
-wblens ls [PATH] [--project P] [--group G] [--json]
+wblens ls [PATH] [--project P] [--group G] [--filter K=V] [--cache auto] [--json]
+wblens summary [PATH] [--sort-by METRIC] [--filter K=V] [--markdown] [--cache auto] [--json]
+wblens sweep [PATH] [--metric M] [--goal min|max] [--agg last|best|min|max] [--filter K=V] [--markdown] [--json]
+wblens check [PATH] [--spike-factor 5.0] [--filter K=V] [--strict] [--fail-on-warn] [--json]
 wblens inspect <PATH_OR_RUN_ID> [--tail 40] [--json]
-wblens diff <RUN_A> <RUN_B> [--path .] [--json]
+wblens diff <RUN_A> <RUN_B> [--path .] [--markdown] [--cache auto] [--json]
 wblens export [PATH] -o report.html [--runs a,b] [--metrics REGEX] [--max-points 800] [--no-media]
 wblens convert [PATH] --to {tensorboard,csv,jsonl,trackio,swanlab} -o OUT_DIR [--runs a,b] [--metrics REGEX]
 wblens demo [-o ./wblens-demo] [--steps 200]

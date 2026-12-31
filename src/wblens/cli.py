@@ -57,7 +57,7 @@ def _cmd_ls(args: argparse.Namespace) -> int:
     store = RunStore(root, db_path=_resolve_cache_db(root, args.cache))
     try:
         store.scan()
-        runs = store.list_runs(project=args.project, run_group=args.group)
+        runs = store.list_runs(project=args.project, run_group=args.group, filters=args.filter)
     finally:
         store.close()
 
@@ -220,6 +220,7 @@ def _cmd_summary(args: argparse.Namespace) -> int:
             sort_by=args.sort_by,
             ascending=asc,
             sparkline_width=args.sparkline_width,
+            filters=args.filter,
         )
     finally:
         store.close()
@@ -302,6 +303,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
             run_group=args.group,
             spike_factor=args.spike_factor,
             min_steps=args.min_steps,
+            filters=args.filter,
         )
     finally:
         store.close()
@@ -322,6 +324,85 @@ def _cmd_check(args: argparse.Namespace) -> int:
         return 1
     if args.strict and res["errors"] > 0:
         return 1
+    return 0
+
+
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    root = Path(args.path).expanduser()
+    store = RunStore(root, db_path=_resolve_cache_db(root, args.cache))
+    try:
+        store.scan()
+        res = store.analyze_sweep(
+            metric=args.metric,
+            goal=args.goal,
+            agg=args.agg,
+            project=args.project,
+            run_group=args.group,
+            filters=args.filter,
+        )
+    finally:
+        store.close()
+
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if not res["metric"] or res["matched_runs"] == 0:
+        print(f"No runs with scalar metric `{args.metric or '(auto)'}` found under {root}")
+        return 0
+
+    params = res["parameters"][: args.top]
+    if args.markdown:
+        print(f"## wblens sweep: `{res['metric']}` ({res['goal']}, agg=`{res['agg']}`, n={res['matched_runs']})\n")
+        if params:
+            print("| Parameter | Kind | Importance | Stat | Direction | Best Value |")
+            print("| :--- | :---: | ---: | :--- | :--- | :--- |")
+            for p in params:
+                stat = (
+                    f"rho={p['spearman']:+.3f} (r={p['pearson']:+.3f})"
+                    if p["kind"] == "numeric" and p["spearman"] is not None and p["pearson"] is not None
+                    else (f"eta²={p['eta_sq']:.3f}" if p["eta_sq"] is not None else "-")
+                )
+                print(
+                    f"| `{p['key']}` | {p['kind']} | {p['importance']:.3f} | {stat} | {p['direction']} | `{_fmt_val(p['best_value'])}` |"
+                )
+        else:
+            print("*(no varying hyperparameters across matched runs)*")
+        if res["best_runs"]:
+            print("\n### Top Runs\n")
+            print(f"| Rank | Run | `{res['metric']}` ({res['agg']}) | Steps |")
+            print("| :---: | :--- | ---: | ---: |")
+            for idx, r in enumerate(res["best_runs"][:5], 1):
+                print(f"| #{idx} | `{r['name']}` | {_fmt_val(r['value'])} | {r['steps']} |")
+        return 0
+
+    print(
+        f"wblens sweep: target={res['metric']} (goal={res['goal']}, agg={res['agg']}, "
+        f"runs={res['matched_runs']}/{res['total_runs']})"
+    )
+    if not params:
+        print("  No varying hyperparameters found across matched runs.")
+    else:
+        print(f"\n  {'PARAMETER':<24} {'KIND':<11} {'IMPORTANCE':<20} {'STAT':<22} {'DIRECTION':<18} {'BEST'}")
+        print("  " + "-" * 106)
+        for p in params:
+            bar_n = max(0, min(12, int(round(p["importance"] * 12))))
+            bar = "█" * bar_n + "░" * (12 - bar_n)
+            imp_str = f"{bar} {p['importance']:.2f}"
+            if p["kind"] == "numeric" and p["spearman"] is not None:
+                stat_str = f"rho={p['spearman']:+.2f} r={p['pearson']:+.2f}" if p["pearson"] is not None else f"rho={p['spearman']:+.2f}"
+            elif p["eta_sq"] is not None:
+                stat_str = f"eta2={p['eta_sq']:.2f} ({p['distinct_values']} grp)"
+            else:
+                stat_str = "-"
+            print(
+                f"  {p['key'][:24]:<24} {p['kind'][:11]:<11} {imp_str:<20} "
+                f"{stat_str:<22} {p['direction'][:18]:<18} {_fmt_val(p['best_value'])}"
+            )
+    if res["best_runs"]:
+        print(f"\n  Top runs by {res['metric']} ({res['agg']}):")
+        for idx, r in enumerate(res["best_runs"][:5], 1):
+            print(f"    #{idx}  {r['name']:<24}  {res['metric']}={_fmt_val(r['value']):<12}  steps={r['steps']}")
     return 0
 
 
@@ -451,6 +532,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")
     p_ls.add_argument("--project", default=None, help="Filter by project name")
     p_ls.add_argument("--group", default=None, help="Filter by run group")
+    p_ls.add_argument("--filter", action="append", default=None, help="Filter runs by config/meta (e.g. lr>=1e-4, scheduler=cosine, tag=demo)")
     p_ls.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto'")
     p_ls.add_argument("--json", action="store_true", help="Emit JSON output")
     p_ls.set_defaults(func=_cmd_ls)
@@ -459,6 +541,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")
     p_sum.add_argument("--project", default=None, help="Filter by project name")
     p_sum.add_argument("--group", default=None, help="Filter by run group")
+    p_sum.add_argument("--filter", action="append", default=None, help="Filter runs by config/meta (repeatable)")
     p_sum.add_argument("--metrics", default=None, help="Regex filter for scalar metric names")
     p_sum.add_argument("--sort-by", default=None, help="Sort leaderboard by this metric's last value")
     p_sum.add_argument("--asc", action="store_true", help="Force ascending sort order")
@@ -472,10 +555,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum.add_argument("--json", action="store_true", help="Emit JSON output")
     p_sum.set_defaults(func=_cmd_summary)
 
+    p_swp = sub.add_parser("sweep", help="Rank hyperparameter importance (Spearman/Pearson & eta^2) for a target metric")
+    p_swp.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")
+    p_swp.add_argument("--metric", "-m", default=None, help="Target scalar metric (default: auto-select eval/loss or train/loss)")
+    p_swp.add_argument("--goal", choices=["min", "max"], default=None, help="Optimization direction (default: inferred from metric name)")
+    p_swp.add_argument("--agg", choices=["last", "best", "min", "max"], default="last", help="Per-run scalar aggregation (default: last)")
+    p_swp.add_argument("--project", default=None, help="Filter by project name")
+    p_swp.add_argument("--group", default=None, help="Filter by run group")
+    p_swp.add_argument("--filter", action="append", default=None, help="Filter runs by config/meta (repeatable)")
+    p_swp.add_argument("--top", type=int, default=12, help="Max parameters to display (default: 12)")
+    p_swp.add_argument("--markdown", "--md", action="store_true", help="Emit GitHub-Flavored Markdown table")
+    p_swp.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto'")
+    p_swp.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_swp.set_defaults(func=_cmd_sweep)
+
     p_chk = sub.add_parser("check", help="Detect NaN/Inf values, crashes, zero-step runs, and loss spikes")
     p_chk.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")
     p_chk.add_argument("--project", default=None, help="Filter by project name")
     p_chk.add_argument("--group", default=None, help="Filter by run group")
+    p_chk.add_argument("--filter", action="append", default=None, help="Filter runs by config/meta (repeatable)")
     p_chk.add_argument("--spike-factor", type=float, default=5.0, help="Loss spike multiplier over trailing median (default: 5.0)")
     p_chk.add_argument("--min-steps", type=int, default=1, help="Minimum expected logged steps (default: 1)")
     p_chk.add_argument("--strict", action="store_true", help="Exit 1 if any ERROR finding is detected")

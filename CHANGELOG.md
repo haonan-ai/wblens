@@ -2,6 +2,13 @@
 
 All notable changes to `wblens` will be documented in this file.
 
+## [0.5.0] - 2026-12-31
+
+### Added
+- **`wblens sweep [path]` zero-dependency hyperparameter importance & correlation analyzer**: Ranks every varying config key (including flattened nested configs like `model.dropout`) against any target metric (`--metric`, auto-inferred `--goal min|max`, `--agg last|best|min|max`) using pure-Python Spearman rank correlation ($\rho$, with average-rank tie handling) + Pearson $r$ for numeric hyperparams and $\eta^2$ variance-explained for categorical/boolean hyperparams, with SSH terminal bar charts, `--markdown`, and `--json`.
+- **Web UI `Sweep` tab & `/api/sweep` HTTP endpoint**: Interactive hyperparameter importance bars, target metric & aggregation selectors, and Top-Runs leaderboard in both live `wblens watch` and single-file `wblens export` offline HTML reports.
+- **Repeatable `--filter` expressions across `ls`, `summary`, `check`, and `sweep`**: Filter offline runs by nested config keys or metadata using `=`, `!=`, `>=`, `<=`, `>`, `<` (e.g. `--filter scheduler=cosine --filter lr>=3e-4 --filter tag=demo`).
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

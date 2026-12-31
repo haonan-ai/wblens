@@ -861,6 +861,7 @@ class RunStore:
         project: str | None = None,
         run_group: str | None = None,
         uids: list[str] | None = None,
+        filters: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock:
             clauses: list[str] = []
@@ -921,6 +922,8 @@ class RunStore:
                         "num_media": int(row["num_media"]),
                     }
                 )
+            if filters:
+                result = [r for r in result if match_config_filters(r, filters)]
             return result
 
     def list_metrics(self, *, run_uids: list[str] | None = None, pattern: str | None = None) -> list[str]:
@@ -1153,9 +1156,10 @@ class RunStore:
         sort_by: str | None = None,
         ascending: bool | None = None,
         sparkline_width: int = 10,
+        filters: list[str] | None = None,
     ) -> dict[str, Any]:
         """Build a multi-run leaderboard with differing config keys, metric stats, and Unicode sparklines."""
-        runs = self.list_runs(project=project, run_group=run_group)
+        runs = self.list_runs(project=project, run_group=run_group, filters=filters)
         uids = [r["uid"] for r in runs]
         metrics = self.list_metrics(run_uids=uids, pattern=metric_pattern)
 
@@ -1239,9 +1243,10 @@ class RunStore:
         run_group: str | None = None,
         spike_factor: float = 5.0,
         min_steps: int = 1,
+        filters: list[str] | None = None,
     ) -> dict[str, Any]:
         """Run deterministic health diagnostics (NaN/Inf, crashes, zero-step runs, loss spikes, parse warnings)."""
-        runs = self.list_runs(project=project, run_group=run_group)
+        runs = self.list_runs(project=project, run_group=run_group, filters=filters)
         uids = [r["uid"] for r in runs]
         findings: list[dict[str, Any]] = []
 
@@ -1361,6 +1366,173 @@ class RunStore:
             "findings": findings,
         }
 
+    def analyze_sweep(
+        self,
+        metric: str | None = None,
+        *,
+        goal: str | None = None,
+        agg: str = "last",
+        project: str | None = None,
+        run_group: str | None = None,
+        filters: list[str] | None = None,
+        uids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Compute zero-dependency hyperparameter importance (Spearman/Pearson & categorical eta^2)."""
+        runs = self.list_runs(project=project, run_group=run_group, uids=uids, filters=filters)
+        run_uids = [r["uid"] for r in runs]
+        available_metrics = self.list_metrics(run_uids=run_uids)
+
+        target_metric = metric
+        if not target_metric:
+            for cand in ("eval/loss", "val/loss", "eval/acc", "val/acc", "train/loss", "loss"):
+                if cand in available_metrics:
+                    target_metric = cand
+                    break
+            if not target_metric and available_metrics:
+                target_metric = available_metrics[0]
+
+        if not target_metric or not runs:
+            return {
+                "metric": target_metric or "",
+                "goal": goal or "min",
+                "agg": agg,
+                "available_metrics": available_metrics,
+                "total_runs": len(runs),
+                "matched_runs": 0,
+                "best_runs": [],
+                "parameters": [],
+            }
+
+        eff_goal = goal if goal in {"min", "max"} else ("min" if is_lower_better_metric(target_metric) else "max")
+        eff_agg = agg if agg in {"last", "best", "min", "max"} else "last"
+
+        series = self.query_series([target_metric], run_uids=run_uids, x_axis="step", max_points=0).get(target_metric, {})
+        scored_runs: list[dict[str, Any]] = []
+        for r in runs:
+            pts = series.get(r["uid"], [])
+            if not pts:
+                continue
+            ys = [p[1] for p in pts if math.isfinite(p[1])]
+            if not ys:
+                continue
+            if eff_agg == "min" or (eff_agg == "best" and eff_goal == "min"):
+                y_val = min(ys)
+            elif eff_agg == "max" or (eff_agg == "best" and eff_goal == "max"):
+                y_val = max(ys)
+            else:
+                y_val = ys[-1]
+            flat_cfg = flatten_config(r["config"])
+            scored_runs.append(
+                {
+                    "uid": r["uid"],
+                    "run_id": r["run_id"],
+                    "name": r["name"],
+                    "state": r["state"],
+                    "steps": r["num_steps"],
+                    "value": y_val,
+                    "flat_config": flat_cfg,
+                }
+            )
+
+        scored_runs.sort(key=lambda x: x["value"] if eff_goal == "min" else -x["value"])
+
+        all_keys = sorted({k for sr in scored_runs for k in sr["flat_config"]})
+        parameters: list[dict[str, Any]] = []
+
+        for key in all_keys:
+            pairs = [(sr["flat_config"][key], sr["value"]) for sr in scored_runs if key in sr["flat_config"] and sr["flat_config"][key] is not None]
+            if len(pairs) < 2:
+                continue
+            distinct_raw = {json.dumps(x, sort_keys=True, ensure_ascii=False) for x, _ in pairs}
+            if len(distinct_raw) < 2:
+                continue
+
+            all_numeric = all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)) for x, _ in pairs)
+            if all_numeric:
+                xs = [float(x) for x, _ in pairs]
+                ys = [float(y) for _, y in pairs]
+                spearman = _spearman_corr(xs, ys)
+                pearson = _pearson_corr(xs, ys)
+                imp = abs(spearman) if spearman is not None else (abs(pearson) if pearson is not None else 0.0)
+                corr_sign = spearman if spearman is not None else (pearson or 0.0)
+                if imp < 0.05:
+                    direction = "neutral"
+                elif eff_goal == "min":
+                    direction = "lower helps" if corr_sign > 0 else "higher helps"
+                else:
+                    direction = "higher helps" if corr_sign > 0 else "lower helps"
+
+                # Group by value to report best observed value
+                by_val: dict[float, list[float]] = {}
+                for xv, yv in zip(xs, ys, strict=False):
+                    by_val.setdefault(xv, []).append(yv)
+                best_x = min(by_val, key=lambda v: statistics.fmean(by_val[v])) if eff_goal == "min" else max(by_val, key=lambda v: statistics.fmean(by_val[v]))
+                parameters.append(
+                    {
+                        "key": key,
+                        "kind": "numeric",
+                        "importance": round(imp, 4),
+                        "spearman": round(spearman, 4) if spearman is not None else None,
+                        "pearson": round(pearson, 4) if pearson is not None else None,
+                        "eta_sq": None,
+                        "direction": direction,
+                        "best_value": best_x,
+                        "n_runs": len(pairs),
+                        "distinct_values": len(by_val),
+                    }
+                )
+            else:
+                groups: dict[str, list[float]] = {}
+                for xv, yv in pairs:
+                    lbl = str(xv)
+                    groups.setdefault(lbl, []).append(float(yv))
+                eta_sq = _categorical_eta_sq(groups)
+                means = {k: statistics.fmean(vs) for k, vs in groups.items()}
+                best_cat = min(means, key=lambda k: means[k]) if eff_goal == "min" else max(means, key=lambda k: means[k])
+                parameters.append(
+                    {
+                        "key": key,
+                        "kind": "categorical",
+                        "importance": round(eta_sq, 4),
+                        "spearman": None,
+                        "pearson": None,
+                        "eta_sq": round(eta_sq, 4),
+                        "direction": f"best: {best_cat}",
+                        "best_value": best_cat,
+                        "n_runs": len(pairs),
+                        "distinct_values": len(groups),
+                        "groups": [
+                            {"label": k, "mean": round(means[k], 6), "count": len(groups[k])}
+                            for k in sorted(means, key=lambda g: means[g] if eff_goal == "min" else -means[g])
+                        ],
+                    }
+                )
+
+        parameters.sort(key=lambda p: (-p["importance"], p["key"]))
+        best_runs = [
+            {
+                "uid": sr["uid"],
+                "run_id": sr["run_id"],
+                "name": sr["name"],
+                "state": sr["state"],
+                "steps": sr["steps"],
+                "value": sr["value"],
+                "config": {p["key"]: sr["flat_config"].get(p["key"]) for p in parameters[:6]},
+            }
+            for sr in scored_runs[:10]
+        ]
+
+        return {
+            "metric": target_metric,
+            "goal": eff_goal,
+            "agg": eff_agg,
+            "available_metrics": available_metrics,
+            "total_runs": len(runs),
+            "matched_runs": len(scored_runs),
+            "best_runs": best_runs,
+            "parameters": parameters,
+        }
+
     def resolve_media_path(self, run_uid: str, rel_path: str) -> Path | None:
         """Safely resolve a media file inside a run's `files/` directory (blocks path traversal)."""
         with self._lock:
@@ -1376,6 +1548,143 @@ class RunStore:
         if not _safe_is_file(candidate):
             return None
         return candidate
+
+
+# --- Zero-dependency config flattening, filtering, and sweep statistics ---
+
+
+def flatten_config(cfg: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten nested config dicts into dotted keys (skipping private `_` keys)."""
+    out: dict[str, Any] = {}
+    for k, v in cfg.items():
+        if str(k).startswith("_"):
+            continue
+        full = f"{prefix}.{k}" if prefix else str(k)
+        if isinstance(v, dict):
+            out.update(flatten_config(v, full))
+        elif isinstance(v, (list, tuple)):
+            out[full] = json.dumps(v, ensure_ascii=False)
+        else:
+            out[full] = v
+    return out
+
+
+_FILTER_RE = re.compile(r"^\s*([A-Za-z0-9_.\-/]+)\s*(>=|<=|!=|==|=|>|<)\s*(.+?)\s*$")
+
+
+def _parse_filter_num(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if math.isfinite(float(val)) else None
+    try:
+        f = float(str(val))
+        return f if math.isfinite(f) else None
+    except ValueError:
+        return None
+
+
+def match_config_filters(run: dict[str, Any], filters: list[str]) -> bool:
+    """Return True if a run satisfies all `key<op>value` filter expressions."""
+    if not filters:
+        return True
+    flat = flatten_config(run.get("config") or {})
+    for expr in filters:
+        m = _FILTER_RE.match(expr)
+        if not m:
+            continue
+        key, op, raw_rhs = m.groups()
+        if key == "tag":
+            tags = [str(t).lower() for t in (run.get("tags") or [])]
+            has_tag = raw_rhs.lower() in tags
+            if op in {"=", "=="} and not has_tag:
+                return False
+            if op == "!=" and has_tag:
+                return False
+            continue
+        if key in {"state", "group", "project", "name", "run_id"}:
+            lhs: Any = run.get(key)
+        else:
+            lhs = flat.get(key)
+        if lhs is None:
+            if op == "!=":
+                continue
+            return False
+
+        if op in {">=", "<=", ">", "<"}:
+            lf = _parse_filter_num(lhs)
+            rf = _parse_filter_num(raw_rhs)
+            if lf is None or rf is None:
+                return False
+            if op == ">=" and not (lf >= rf):
+                return False
+            if op == "<=" and not (lf <= rf):
+                return False
+            if op == ">" and not (lf > rf):
+                return False
+            if op == "<" and not (lf < rf):
+                return False
+        else:
+            lf = _parse_filter_num(lhs)
+            rf = _parse_filter_num(raw_rhs)
+            if lf is not None and rf is not None:
+                eq = math.isclose(lf, rf, rel_tol=1e-9, abs_tol=1e-12)
+            else:
+                eq = str(lhs).strip().lower() == raw_rhs.strip().lower()
+            if op in {"=", "=="} and not eq:
+                return False
+            if op == "!=" and eq:
+                return False
+    return True
+
+
+def _average_ranks(values: list[float]) -> list[float]:
+    indexed = sorted(enumerate(values), key=lambda kv: kv[1])
+    ranks = [0.0] * len(values)
+    i = 0
+    n = len(indexed)
+    while i < n:
+        j = i + 1
+        while j < n and indexed[j][1] == indexed[i][1]:
+            j += 1
+        avg_rank = (i + j - 1) / 2.0 + 1.0
+        for k in range(i, j):
+            ranks[indexed[k][0]] = avg_rank
+        i = j
+    return ranks
+
+
+def _pearson_corr(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 2 or len(ys) != n:
+        return None
+    mx = statistics.fmean(xs)
+    my = statistics.fmean(ys)
+    dx = [x - mx for x in xs]
+    dy = [y - my for y in ys]
+    vx = sum(a * a for a in dx)
+    vy = sum(b * b for b in dy)
+    if vx <= 0.0 or vy <= 0.0:
+        return None
+    return max(-1.0, min(1.0, sum(a * b for a, b in zip(dx, dy, strict=False)) / math.sqrt(vx * vy)))
+
+
+def _spearman_corr(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) < 2 or len(xs) != len(ys):
+        return None
+    return _pearson_corr(_average_ranks(xs), _average_ranks(ys))
+
+
+def _categorical_eta_sq(groups: dict[str, list[float]]) -> float:
+    all_vals = [v for vs in groups.values() for v in vs]
+    if len(all_vals) < 2:
+        return 0.0
+    grand = statistics.fmean(all_vals)
+    ss_total = sum((v - grand) ** 2 for v in all_vals)
+    if ss_total <= 0.0:
+        return 0.0
+    ss_between = sum(len(vs) * (statistics.fmean(vs) - grand) ** 2 for vs in groups.values() if vs)
+    return max(0.0, min(1.0, ss_between / ss_total))
 
 
 # --- Minimal zero-dependency PNG generator + realistic `.wandb` demo builder ---

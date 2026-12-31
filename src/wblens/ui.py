@@ -225,6 +225,7 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
       <button class="tab-btn" data-tab="system">System</button>
       <button class="tab-btn" data-tab="media">Media</button>
       <button class="tab-btn" data-tab="config">Config &amp; Diff</button>
+      <button class="tab-btn" data-tab="sweep">Sweep</button>
       <button class="tab-btn" data-tab="health" id="healthTabBtn">Health</button>
       <button class="tab-btn" data-tab="logs">Logs</button>
     </div>
@@ -311,6 +312,9 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
     media: [],
     mediaKeyFilter: "",
     health: null,
+    sweep: null,
+    sweepMetric: "",
+    sweepAgg: "last",
     logsCache: {{}},
     selectedLogRun: "",
     diffOnly: true,
@@ -421,6 +425,7 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
       state.sysSeries = d.sys_series || {{}};
       state.media = d.media || [];
       state.health = d.health || null;
+      state.sweep = d.sweep || null;
       state.logsCache = d.logs || {{}};
       $("modeBadge").textContent = "STATIC REPORT";
       $("refreshBtn").style.display = "none";
@@ -462,6 +467,12 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
     }} else if (state.tab === "media") {{
       const res = await apiGet("/api/media");
       state.media = res.media || [];
+    }} else if (state.tab === "sweep") {{
+      const q = new URLSearchParams();
+      if (state.sweepMetric) q.set("metric", state.sweepMetric);
+      if (state.sweepAgg) q.set("agg", state.sweepAgg);
+      state.sweep = await apiGet(`/api/sweep?${{q}}`);
+      if (!state.sweepMetric && state.sweep && state.sweep.metric) state.sweepMetric = state.sweep.metric;
     }} else if (state.tab === "logs" && state.selectedLogRun) {{
       const res = await apiGet(`/api/logs?run_uid=${{encodeURIComponent(state.selectedLogRun)}}&tail=600`);
       state.logsCache[state.selectedLogRun] = res.logs || [];
@@ -1136,12 +1147,62 @@ td.best-cell {{ background: var(--best-bg); color: var(--ok); font-weight: 700; 
     el.innerHTML = `<div class="card" style="padding:14px"><div style="margin-bottom:10px;font-weight:600">${{h.runs_checked || 0}} run(s) checked · <span style="color:var(--err)">${{h.errors || 0}} error(s)</span> · <span style="color:var(--warn)">${{h.warnings || 0}} warning(s)</span></div><div style="overflow:auto"><table class="tbl"><thead><tr><th>Severity</th><th>Code</th><th>Run</th><th>Metric</th><th>Step</th><th>Detail</th></tr></thead><tbody>${{rows}}</tbody></table></div></div>`;
   }}
 
+  function renderSweep() {{
+    const el = $("content");
+    const sw = state.sweep;
+    if (!sw) {{ el.innerHTML = `<div class="empty">Sweep importance data not loaded yet.</div>`; return; }}
+    const avail = sw.available_metrics || state.metrics || [];
+    const curMetric = state.sweepMetric || sw.metric || "";
+    const controls = BOOT.static ? `<div style="margin-bottom:10px;color:var(--muted);font-size:12px">Target: <code>${{esc(sw.metric)}}</code> (goal=${{esc(sw.goal)}}, agg=${{esc(sw.agg)}}, n=${{sw.matched_runs}})</div>` : `
+      <div style="margin-bottom:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <label>Target metric: <select id="sweepMetricSel">
+          ${{avail.map((m) => `<option value="${{esc(m)}}" ${{m === curMetric ? "selected" : ""}}>${{esc(m)}}</option>`).join("")}}
+        </select></label>
+        <label>Agg: <select id="sweepAggSel">
+          ${{["last", "best", "min", "max"].map((a) => `<option value="${{a}}" ${{a === state.sweepAgg ? "selected" : ""}}>${{a}}</option>`).join("")}}
+        </select></label>
+        <span style="color:var(--muted);font-size:12px">goal=${{esc(sw.goal)}} · ${{sw.matched_runs}}/${{sw.total_runs}} runs</span>
+      </div>`;
+    const params = sw.parameters || [];
+    const paramRows = params.map((p) => {{
+      const pct = Math.max(2, Math.min(100, Math.round((p.importance || 0) * 100)));
+      const stat = p.kind === "numeric" && p.spearman !== null
+        ? `ρ=${{p.spearman >= 0 ? "+" : ""}}${{p.spearman.toFixed(3)}} · r=${{p.pearson !== null ? (p.pearson >= 0 ? "+" : "") + p.pearson.toFixed(3) : "-"}}`
+        : (p.eta_sq !== null ? `η²=${{p.eta_sq.toFixed(3)}} (${{p.distinct_values}} grp)` : "-");
+      return `<tr>
+        <td><code>${{esc(p.key)}}</code></td>
+        <td>${{esc(p.kind)}}</td>
+        <td style="min-width:150px"><div style="display:flex;align-items:center;gap:8px"><div style="flex:1;height:8px;background:var(--panel2);border-radius:4px;overflow:hidden"><div style="width:${{pct}}%;height:100%;background:var(--accent)"></div></div><span>${{(p.importance || 0).toFixed(3)}}</span></div></td>
+        <td><code>${{esc(stat)}}</code></td>
+        <td>${{esc(p.direction)}}</td>
+        <td><code>${{esc(fmtNum(p.best_value))}}</code></td>
+      </tr>`;
+    }}).join("");
+    const topRows = (sw.best_runs || []).slice(0, 8).map((r, i) => `<tr><td>#${{i+1}}</td><td>${{esc(r.name)}}</td><td><code>${{esc(fmtNum(r.value))}}</code></td><td>${{r.steps}}</td><td>${{esc(r.state)}}</td></tr>`).join("");
+    el.innerHTML = controls + `
+      <div class="section-hdr"><span>Hyperparameter Importance (${{params.length}} varying keys)</span></div>
+      <div style="overflow:auto;margin-bottom:18px"><table>
+        <thead><tr><th>Parameter</th><th>Kind</th><th>Importance</th><th>Statistic</th><th>Direction</th><th>Best Observed</th></tr></thead>
+        <tbody>${{paramRows || '<tr><td colspan="6" style="color:var(--muted)">Need ≥2 runs with varying hyperparameters to compute importance.</td></tr>'}}</tbody>
+      </table></div>
+      <div class="section-hdr"><span>Top Runs by ${{esc(sw.metric || "metric")}} (${{esc(sw.agg)}})</span></div>
+      <div style="overflow:auto"><table>
+        <thead><tr><th>Rank</th><th>Run</th><th>${{esc(sw.metric || "Value")}}</th><th>Steps</th><th>State</th></tr></thead>
+        <tbody>${{topRows || '<tr><td colspan="5" style="color:var(--muted)">No scored runs.</td></tr>'}}</tbody>
+      </table></div>`;
+    const mSel = $("sweepMetricSel");
+    if (mSel) mSel.addEventListener("change", async (e) => {{ state.sweepMetric = e.target.value; await loadCurrentTabData(); renderSweep(); }});
+    const aSel = $("sweepAggSel");
+    if (aSel) aSel.addEventListener("change", async (e) => {{ state.sweepAgg = e.target.value; await loadCurrentTabData(); renderSweep(); }});
+  }}
+
   function renderMain() {{
     $("chartToolbar").style.display = (state.tab === "charts" || state.tab === "system") ? "flex" : "none";
     if (state.tab === "charts") renderChartsPanel(state.metrics, state.series);
     else if (state.tab === "system") renderChartsPanel(state.sysMetrics, state.sysSeries);
     else if (state.tab === "media") renderMedia();
     else if (state.tab === "config") renderConfigAndSummary();
+    else if (state.tab === "sweep") renderSweep();
     else if (state.tab === "health") renderHealth();
     else if (state.tab === "logs") renderLogs();
   }}

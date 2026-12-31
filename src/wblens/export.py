@@ -91,6 +91,7 @@ def build_static_report_html(
         "media": media_out,
         "logs": logs_out,
         "health": store.check_runs(),
+        "sweep": store.analyze_sweep(uids=uids if uids else None),
     }
     return render_dashboard_html(
         title=title,

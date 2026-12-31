@@ -32,8 +32,11 @@ uvx wblens watch ./wandb --cache auto
 uvx wblens summary ./wandb --sort-by eval/loss
 uvx wblens summary ./wandb --sort-by eval/loss --markdown
 
-# 自动体检训练异常（NaN/Inf、非零退出崩溃、0 步卡死、loss 尖峰；支持 CI --strict）
-uvx wblens check ./wandb --strict
+# 零依赖超参重要性/相关性排行（Spearman/Pearson + 类别 eta²，直接找出影响 loss/acc 的关键超参）
+uvx wblens sweep ./wandb --metric eval/loss --markdown
+
+# 自动体检训练异常（NaN/Inf、非零退出崩溃、0 步卡死、loss 尖峰；支持 --filter 与 CI --strict）
+uvx wblens check ./wandb --strict --filter scheduler=cosine
 
 # 或直接在 SSH 终端秒看两组实验的超参与指标差异（支持 --markdown）
 uvx wblens diff baseline-lr3e4 cosine-warmup-s1 --path ./wandb --markdown
@@ -73,7 +76,7 @@ uvx wblens watch /tmp/wblens-demo/wandb
 
 ---
 
-## 核心能力（`v0.4.0`）
+## 核心能力（`v0.5.0`）
 
 - **纯标准库 `.wandb` 二进制解析器**：完整实现 IEEE CRC32（`zlib.crc32`）校验、32 KiB LevelDB 跨块分片重组、快速路径 Protobuf 解码、新版 `wandb 0.20–0.32+` 扁平化媒体对象重组（完整保留 `caption`/`width`/`height` 并过滤 `.size`/`.ncols` 噪音）、`AlertRecord` 与旧版 `files/config.yaml` 回退。
 - **类 W&B 交互式本地 Web 看板**：
@@ -83,7 +86,7 @@ uvx wblens watch /tmp/wblens-demo/wandb
   - 单图一键导出高清 **`↓PNG`**（自带标题与图例，直接贴论文/周报）与 **`⤢`** 全屏放大弹窗；
   - **自定义 X 轴**（支持 `step`、`runtime`、`timestamp` 或任意已记录的标量指标如 `optim/tokens_M`）；
   - **按 Group 聚合均值±标准差阴影带**、对数 Y 轴、1/2/3 列切换、快捷键（`/` 搜指标、`Esc` 复位/关弹窗）；
-  - **System**（GPU/CPU/内存监控）、**Media**（按键分组的图像/视频/表格）、**Config & Diff**（自动绿底高亮最低 loss / 最高 acc）、**Health**（`NaN`/`Inf`/崩溃/loss 尖峰异常体检面板，支持 `/api/check` 与 `/api/summary`）、**Logs**（训练日志）。
+  - **System**（GPU/CPU/内存监控）、**Media**（按键分组的图像/视频/表格）、**Config & Diff**（自动绿底高亮最低 loss / 最高 acc）、**Sweep**（零依赖超参重要性/Spearman/$\eta^2$ 排行与 Top Runs 榜单，支持 `/api/sweep`）、**Health**（`NaN`/`Inf`/崩溃/loss 尖峰异常体检面板，支持 `/api/check` 与 `/api/summary`）、**Logs**（训练日志）。
 - **严格离线安全**：零 CDN、零外链、严格 CSP、JSON `<script>` 防 XSS 转义、媒体接口防路径穿越。
 
 ## License
