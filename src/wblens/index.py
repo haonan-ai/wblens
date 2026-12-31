@@ -1533,6 +1533,115 @@ class RunStore:
             "parameters": parameters,
         }
 
+    def aggregate_groups(
+        self,
+        *,
+        by: str = "group",
+        agg: str = "last",
+        metric_pattern: str | None = None,
+        sort_by: str | None = None,
+        ascending: bool | None = None,
+        project: str | None = None,
+        run_group: str | None = None,
+        filters: list[str] | None = None,
+        uids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate multi-seed runs by run group or config key (mean, sample std, min, max, 95% CI)."""
+        runs = self.list_runs(project=project, run_group=run_group, uids=uids, filters=filters)
+        run_uids = [r["uid"] for r in runs]
+        all_metrics = self.list_metrics(run_uids=run_uids)
+        if metric_pattern:
+            try:
+                rx = re.compile(metric_pattern)
+                metrics = [m for m in all_metrics if rx.search(m)]
+            except re.error:
+                metrics = [m for m in all_metrics if metric_pattern in m]
+        else:
+            metrics = all_metrics
+
+        if not runs:
+            return {"by": by, "agg": agg, "metrics": metrics, "total_runs": 0, "groups": []}
+
+        eff_agg = agg if agg in {"last", "best", "min", "max"} else "last"
+        series_map = self.query_series(metrics, run_uids=run_uids, x_axis="step", max_points=0) if metrics else {}
+
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for r in runs:
+            if by == "group":
+                gkey = r.get("group") or "(ungrouped)"
+            elif by == "project":
+                gkey = r.get("project") or "(default)"
+            elif by == "job_type":
+                gkey = r.get("job_type") or "(none)"
+            else:
+                flat_cfg = flatten_config(r["config"])
+                raw_v = flat_cfg.get(by)
+                gkey = "(missing)" if raw_v is None else str(raw_v)
+            buckets.setdefault(str(gkey), []).append(r)
+
+        group_rows: list[dict[str, Any]] = []
+        for gkey, gruns in buckets.items():
+            m_stats: dict[str, dict[str, Any]] = {}
+            for m in metrics:
+                lower_better = is_lower_better_metric(m)
+                vals: list[float] = []
+                for r in gruns:
+                    pts = series_map.get(m, {}).get(r["uid"], [])
+                    ys = [p[1] for p in pts if math.isfinite(p[1])]
+                    if not ys:
+                        continue
+                    if eff_agg == "min" or (eff_agg == "best" and lower_better):
+                        vals.append(min(ys))
+                    elif eff_agg == "max" or (eff_agg == "best" and not lower_better):
+                        vals.append(max(ys))
+                    else:
+                        vals.append(ys[-1])
+                if not vals:
+                    continue
+                n = len(vals)
+                mean = sum(vals) / n
+                std = math.sqrt(sum((x - mean) ** 2 for x in vals) / (n - 1)) if n > 1 else 0.0
+                se = std / math.sqrt(n) if n > 1 else 0.0
+                m_stats[m] = {
+                    "n": n,
+                    "mean": mean,
+                    "std": std,
+                    "se": se,
+                    "ci95": 1.96 * se,
+                    "min": min(vals),
+                    "max": max(vals),
+                }
+            group_rows.append(
+                {
+                    "group": gkey,
+                    "n_runs": len(gruns),
+                    "run_ids": [r["run_id"] for r in gruns],
+                    "avg_steps": round(sum(r["num_steps"] for r in gruns) / len(gruns), 1),
+                    "metrics": m_stats,
+                }
+            )
+
+        if sort_by and sort_by in metrics:
+            asc = ascending if ascending is not None else is_lower_better_metric(sort_by)
+            group_rows.sort(
+                key=lambda g: (
+                    g["metrics"].get(sort_by) is None,
+                    (g["metrics"][sort_by]["mean"] if asc else -g["metrics"][sort_by]["mean"])
+                    if sort_by in g["metrics"]
+                    else 0.0,
+                )
+            )
+        else:
+            group_rows.sort(key=lambda g: (-g["n_runs"], g["group"]))
+
+        return {
+            "by": by,
+            "agg": eff_agg,
+            "metrics": metrics,
+            "total_runs": len(runs),
+            "groups": group_rows,
+        }
+
     def resolve_media_path(self, run_uid: str, rel_path: str) -> Path | None:
         """Safely resolve a media file inside a run's `files/` directory (blocks path traversal)."""
         with self._lock:

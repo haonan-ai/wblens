@@ -207,6 +207,101 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _latex_escape(s: str) -> str:
+    return s.replace("\\", "\\textbackslash{}").replace("_", "\\_").replace("%", "\\%").replace("&", "\\&")
+
+
+def _cmd_group(args: argparse.Namespace) -> int:
+    from .index import is_lower_better_metric
+
+    root = Path(args.path).expanduser()
+    store = RunStore(root, db_path=_resolve_cache_db(root, args.cache))
+    asc: bool | None = True if args.asc else (False if args.desc else None)
+    try:
+        store.scan()
+        data = store.aggregate_groups(
+            by=args.by,
+            agg=args.agg,
+            metric_pattern=args.metrics,
+            sort_by=args.sort_by,
+            ascending=asc,
+            project=args.project,
+            run_group=args.group,
+            filters=args.filter,
+        )
+    finally:
+        store.close()
+
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+
+    groups = data["groups"]
+    if not groups:
+        print(f"No .wandb runs found under {root}")
+        return 0
+
+    metric_cols = data["metrics"][: args.max_metrics]
+    if args.sort_by and args.sort_by in data["metrics"] and args.sort_by not in metric_cols:
+        metric_cols = [args.sort_by] + metric_cols[:-1]
+
+    # Identify best group per metric for optional bolding in LaTeX
+    best_by_metric: dict[str, str] = {}
+    for m in metric_cols:
+        cands = [(g["group"], g["metrics"][m]["mean"]) for g in groups if m in g["metrics"]]
+        if cands:
+            lb = is_lower_better_metric(m)
+            best_by_metric[m] = (min(cands, key=lambda x: x[1]) if lb else max(cands, key=lambda x: x[1]))[0]
+
+    if args.latex:
+        cols_spec = "l r " + " ".join(["r"] * len(metric_cols))
+        print("\\begin{tabular}{" + cols_spec + "}")
+        print("\\toprule")
+        hdr = [_latex_escape(args.by), "Seeds"] + [_latex_escape(m) for m in metric_cols]
+        print(" & ".join(hdr) + " \\\\")
+        print("\\midrule")
+        for g in groups:
+            cells = [_latex_escape(g["group"]), str(g["n_runs"])]
+            for m in metric_cols:
+                st = g["metrics"].get(m)
+                if not st:
+                    cells.append("--")
+                else:
+                    s_val = f"{_fmt_val(st['mean'])} $\\pm$ {_fmt_val(st['std'])}"
+                    if best_by_metric.get(m) == g["group"] and len(groups) > 1:
+                        s_val = f"\\textbf{{{s_val}}}"
+                    cells.append(s_val)
+            print(" & ".join(cells) + " \\\\")
+        print("\\bottomrule")
+        print("\\end{tabular}")
+        return 0
+
+    if args.markdown:
+        headers = [f"`{args.by}`", "Seeds"] + [f"`{m}` (mean ± std)" for m in metric_cols]
+        print("| " + " | ".join(headers) + " |")
+        print("| " + " | ".join([":---", "---:"] + ["---:"] * len(metric_cols)) + " |")
+        for g in groups:
+            cells = [f"`{g['group']}`", str(g["n_runs"])]
+            for m in metric_cols:
+                st = g["metrics"].get(m)
+                cells.append(f"{_fmt_val(st['mean'])} ± {_fmt_val(st['std'])}" if st else "-")
+            print("| " + " | ".join(cells) + " |")
+        return 0
+
+    print(f"wblens group — by={data['by']} (agg={data['agg']}, {data['total_runs']} runs -> {len(groups)} groups)")
+    hdr = f"{data['by'].upper()[:20]:<22} {'SEEDS':>5}" + "".join(f" {m[:20]:>22}" for m in metric_cols)
+    print(hdr)
+    print("-" * len(hdr))
+    for g in groups:
+        line = f"{g['group'][:22]:<22} {g['n_runs']:>5}"
+        for m in metric_cols:
+            st = g["metrics"].get(m)
+            cell = f"{_fmt_val(st['mean'])} ± {_fmt_val(st['std'])}" if st else "-"
+            line += f" {cell:>22}"
+        print(line)
+    return 0
+
+
 def _cmd_summary(args: argparse.Namespace) -> int:
     root = Path(args.path).expanduser()
     store = RunStore(root, db_path=_resolve_cache_db(root, args.cache))
@@ -568,6 +663,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_swp.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto'")
     p_swp.add_argument("--json", action="store_true", help="Emit JSON output")
     p_swp.set_defaults(func=_cmd_sweep)
+
+    p_grp = sub.add_parser("group", help="Aggregate multi-seed runs by group or config key (mean ± std, Markdown/LaTeX)")
+    p_grp.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")
+    p_grp.add_argument("--by", default="group", help="Group runs by 'group', 'project', 'job_type', or any config key (default: group)")
+    p_grp.add_argument("--agg", choices=["last", "best", "min", "max"], default="last", help="Per-run scalar aggregation (default: last)")
+    p_grp.add_argument("--project", default=None, help="Filter by project name")
+    p_grp.add_argument("--group", default=None, help="Filter by run group")
+    p_grp.add_argument("--filter", action="append", default=None, help="Filter runs by config/meta (repeatable)")
+    p_grp.add_argument("--metrics", default=None, help="Regex filter for scalar metric names")
+    p_grp.add_argument("--sort-by", default=None, help="Sort groups by this metric's mean")
+    p_grp.add_argument("--asc", action="store_true", help="Force ascending sort order")
+    p_grp.add_argument("--desc", action="store_true", help="Force descending sort order")
+    p_grp.add_argument("--max-metrics", type=int, default=4, help="Max metric columns to display (default: 4)")
+    p_grp.add_argument("--markdown", "--md", action="store_true", help="Emit GitHub-Flavored Markdown table")
+    p_grp.add_argument("--latex", action="store_true", help="Emit paper-ready LaTeX booktabs tabular")
+    p_grp.add_argument("--cache", default=None, help="Persistent SQLite cache path, or 'auto'")
+    p_grp.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_grp.set_defaults(func=_cmd_group)
 
     p_chk = sub.add_parser("check", help="Detect NaN/Inf values, crashes, zero-step runs, and loss spikes")
     p_chk.add_argument("path", nargs="?", default=".", help="Root path to scan (default: .)")

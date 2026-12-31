@@ -2,6 +2,11 @@
 
 All notable changes to `wblens` will be documented in this file.
 
+## [0.6.0] - 2026-12-31
+
+### Added
+- **`wblens group [path] --by <group|project|config_key>` multi-seed ablation aggregator**: Computes per-group seed counts (`n`), mean, sample standard deviation (`std`), standard error (`se`), 95% confidence interval (`ci95`), min, and max across `run_group` or any flattened nested config key (e.g., `--by model.arch`, `--by lr`), with terminal table, `--markdown`, paper-ready `--latex` (`booktabs` with auto-bolded best group per metric), and `--json` outputs.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added
